@@ -707,11 +707,6 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
 
 ---
 
-### Continuous integration on Linux
-- **Goal:** a CI that builds and tests what the project actually ships, on Linux: the PE via cargo-xwin, vkback-unix, vk-store, translate-dir, the native tests (shader, formats, core, umem, vkback lib + policy), and clippy without warnings.
-- **Known:** the inherited Windows workflow was removed; the workspace has ~45 clippy warnings to fix first.
-- **Start:** `tools/build.sh`, `xtask/`.
-
 ## Stability
 
 ### Title crash: upload-chunk node list
@@ -755,6 +750,9 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
 
 ## Recently done (2026-11-28 to 2026-11-30)
 
+- Continuous integration on Linux: `.github/workflows/ci.yml` (no GPU) runs `tools/build.sh`, clippy with
+  `-D warnings` in all five workspaces and the native tests; greenfield and wine carry a copy of the root's clippy
+  table, kept equal by xtask's `lint_tables_match`.
 - D3D12 host path removed: vkback standalone is the only renderer (victory-gpu 107.6k -> 21.1k lines).
 - Flat title address model: the GPU reads all title memory through one window at title address + constant; the old
   page directory and copy numbers are gone (~1,000 lines net removed); reads past the window are counted.
