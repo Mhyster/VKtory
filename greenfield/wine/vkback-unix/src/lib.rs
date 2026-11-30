@@ -38,7 +38,7 @@ fn fail(e: Error) -> i64 {
         Error::UnknownBlock => -2,
         Error::NoMemoryType(_) => -19,
         Error::OutOfMemory(_) => -12,
-        Error::Vulkan(r) => -1000 - r.as_raw() as i64 * -1,
+        Error::Vulkan(r) => -1000 - -(r.as_raw() as i64),
         Error::Os(e) => -(e.raw_os_error().unwrap_or(5) as i64),
         Error::Setup(_) => -5,
     }
@@ -120,9 +120,8 @@ extern "C" fn init(args: *mut c_void) -> i32 {
         // perf (`perf record -t <tid>`) needs the process dumpable: ptrace's read check.
         unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) };
     }
-    let mut cfg = Config::default();
     // vkback renders on this device: every feature, and the surface extensions.
-    cfg.full_features = true;
+    let mut cfg = Config { full_features: true, ..Default::default() };
     if c.a[1] != 0 { cfg.vram_limit = Some(c.a[1]); }
     if c.a[2] != 0 { cfg.chunk_size = c.a[2]; }
     cfg.log = std::sync::Arc::new(|s| eprintln!("umem: {s}"));

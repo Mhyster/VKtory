@@ -7,7 +7,7 @@
 //! t=<unix s> present <n>` line follows once a second, so a parser (<scratch>/coord/toggle-seg.py)
 //! can cut each arm into segments with exact present counts and drop the first seconds after a
 //! switch.
-use umem::switches::{Kind, Switch};
+use umem::switches::Switch;
 
 /// vkback's runtime switches (see umem/src/switches.rs for adding one).
 pub static ALL: &[&Switch] = &[&crate::tape::REC_THREADS, &crate::residency::TRIM_MS];

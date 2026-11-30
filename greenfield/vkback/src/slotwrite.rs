@@ -141,16 +141,16 @@ impl VulkanBackend {
             self.note("slot is not a view", || format!("{:#x} {:x?}", v.addr, v.words));
             // As D3D12: a slot that names no view (any more) reads as null, not as the view it
             // held before.
-            if matches!(v.resolved, Resolved::NotAView(_) | Resolved::Stale) {
-                if let Some(index) = self.slot_index(v.addr) {
-                    // What a view write resets first (below), so the slot is null in every part:
-                    // as victory-gpu's `HostHeap::make_at` with no view kept (`null_for`, then
-                    // `twin_made(index, false)`, `keep(index, None)`). Until 2026-11-27 this path
-                    // left the slot's twin and stride entries, so a nulled slot that had shown a
-                    // depth texture's twin still marked the twin written at every read.
-                    self.slot_reset(index);
-                    self.write_null_slot(index);
-                }
+            if matches!(v.resolved, Resolved::NotAView(_) | Resolved::Stale)
+                && let Some(index) = self.slot_index(v.addr)
+            {
+                // What a view write resets first (below), so the slot is null in every part:
+                // as victory-gpu's `HostHeap::make_at` with no view kept (`null_for`, then
+                // `twin_made(index, false)`, `keep(index, None)`). Until 2026-11-27 this path
+                // left the slot's twin and stride entries, so a nulled slot that had shown a
+                // depth texture's twin still marked the twin written at every read.
+                self.slot_reset(index);
+                self.write_null_slot(index);
             }
             return Exit::Final("the words resolve to no view; live caches only resolved words (live/slots.rs), so the next read resolves them again");
         };
@@ -574,10 +574,10 @@ impl VulkanBackend {
             After::Keep | After::Other => {}
         }
         // Whatever retry the slot owed is over: it is written, or its words changed.
-        if let Some(tries) = self.slot_retry_done(addr) {
-            if exit == Exit::Written {
-                self.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
-            }
+        if let Some(tries) = self.slot_retry_done(addr)
+            && exit == Exit::Written
+        {
+            self.note("slot written at a retry (what it lacked is there now)", || format!("{addr:#x} after {tries} tries"));
         }
     }
 
@@ -625,13 +625,13 @@ impl VulkanBackend {
     /// Slot `index` shows `new` now (None: no evictable image).
     pub(crate) fn slot_set(&mut self, index: u32, new: Option<u64>) {
         let old = self.slot_img.get_mut(index as usize).map_or(0, std::mem::take);
-        if old != 0 {
-            if let Some(n) = self.naming.get_mut(&old) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    self.naming.remove(&old);
-                    self.unnamed.insert(old, (std::time::Instant::now(), self.frame_no));
-                }
+        if old != 0
+            && let Some(n) = self.naming.get_mut(&old)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.naming.remove(&old);
+                self.unnamed.insert(old, (std::time::Instant::now(), self.frame_no));
             }
         }
         if let Some(id) = new {

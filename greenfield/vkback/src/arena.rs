@@ -31,14 +31,14 @@ impl Block {
     }
 }
 
-/// Free range lengths counted per block (`Block::sizes`): every image's memory asked for the largest free
-/// range of every block (`Arena::alloc`'s "next block" check) by scanning all their free ranges, and the
-/// first fit scanned blocks that could not hold it: 13 us of an image's 44 us in the boat cutscenes'
-/// stream-in, ~800 ms per 45 s on the renderer (image-create m1). Now each block counts its free ranges by
-/// length (largest in O(log n)) and the first fit skips blocks whose largest range is too short. The
-/// placement is the same first fit by address (victory-gpu pool.rs `Ranges::take`). It was the A/B switch
-/// `VKB_ARENA_SIZES`, removed in the merge (rule 28; image-create ABBA: arena + bind 180-222 against
-/// 927-970 ms per 45 s of stream-in, learnings image-create.md).
+// Free range lengths counted per block (`Block::sizes`): every image's memory asked for the largest free
+// range of every block (`Arena::alloc`'s "next block" check) by scanning all their free ranges, and the
+// first fit scanned blocks that could not hold it: 13 us of an image's 44 us in the boat cutscenes'
+// stream-in, ~800 ms per 45 s on the renderer (image-create m1). Now each block counts its free ranges by
+// length (largest in O(log n)) and the first fit skips blocks whose largest range is too short. The
+// placement is the same first fit by address (victory-gpu pool.rs `Ranges::take`). It was the A/B switch
+// `VKB_ARENA_SIZES`, removed in the merge (rule 28; image-create ABBA: arena + bind 180-222 against
+// 927-970 ms per 45 s of stream-in, learnings image-create.md).
 
 /// Free ranges by offset and their lengths counted (`Block::sizes`), kept together.
 fn size_add(sizes: &mut Option<&mut BTreeMap<u64, u32>>, len: u64) {
@@ -187,12 +187,12 @@ pub fn give(free: &mut BTreeMap<u64, u64>, off: u64, size: u64) {
 /// `give`, with the lengths counted in `sizes` when given.
 pub fn give_counted(free: &mut BTreeMap<u64, u64>, sizes: &mut Option<&mut BTreeMap<u64, u32>>, off: u64, size: u64) {
     let (mut s, mut l) = (off, size);
-    if let Some((&ps, &pl)) = free.range(..s).next_back() {
-        if ps + pl == s {
-            free.remove(&ps);
-            size_sub(sizes, pl);
-            (s, l) = (ps, pl + l);
-        }
+    if let Some((&ps, &pl)) = free.range(..s).next_back()
+        && ps + pl == s
+    {
+        free.remove(&ps);
+        size_sub(sizes, pl);
+        (s, l) = (ps, pl + l);
     }
     if let Some(nl) = free.remove(&(off + size)) {
         size_sub(sizes, nl);

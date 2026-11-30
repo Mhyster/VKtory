@@ -977,6 +977,7 @@ impl Memory {
     }
 
     /// Enter a mapping into the lookup (and queue its bind).
+    #[allow(clippy::too_many_arguments)]
     fn insert_mapping(&self, st: &mut State, start: usize, len: u64, block: u64, chunk: u32, chunk_off: u64, bind: bool, cpu: bool) -> Result<()> {
         let _t = crate::span!("book insert_mapping");
         let mut recs = Vec::new();
@@ -1037,7 +1038,7 @@ impl Memory {
                     // caller unmaps it after the carve): a sampled range's bytes are hashed now.
                     st.stale_count += 1;
                     // (A GPU-only piece has no CPU view to hash: never sampled.)
-                    let sample = (m.cpu && st.stale_count % STALE_SAMPLE == 0).then(|| unsafe { content_hash(from as *const u8, to - from) });
+                    let sample = (m.cpu && st.stale_count.is_multiple_of(STALE_SAMPLE)).then(|| unsafe { content_hash(from as *const u8, to - from) });
                     let made = std::time::Instant::now();
                     st.stale.insert(from, Stale { end: to, chunk: m.chunk, chunk_off: m.chunk_off + (from - ms) as u64, made, sample });
                     st.stale_age.push_back((made, from));
@@ -1091,7 +1092,7 @@ impl Memory {
     }
 
     fn check_range(addr: usize, len: u64) -> Result<()> {
-        if addr as u64 % PAGE != 0 || len % PAGE != 0 || len == 0 { return Err(Error::Invalid("address and length must be 4 KiB aligned, length > 0")); }
+        if !(addr as u64).is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) || len == 0 { return Err(Error::Invalid("address and length must be 4 KiB aligned, length > 0")); }
         if addr as u64 + len > ADDR_LIMIT { return Err(Error::Invalid("address above 2^48")); }
         Ok(())
     }

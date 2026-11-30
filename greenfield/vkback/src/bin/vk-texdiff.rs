@@ -158,10 +158,10 @@ mod d3d12 {
         use ash::vk::Format as F;
         if depth {
             let d = match f {
-                19 | 20 | 21 | 22 => Some(F::D32_SFLOAT_S8_UINT),
+                19..=22 => Some(F::D32_SFLOAT_S8_UINT),
                 39 | 41 => Some(F::D32_SFLOAT),
                 40 => Some(F::D32_SFLOAT),
-                44 | 45 | 46 | 47 => Some(F::D24_UNORM_S8_UINT),
+                44..=47 => Some(F::D24_UNORM_S8_UINT),
                 53 | 55 | 56 => Some(F::D16_UNORM),
                 _ => None,
             };
@@ -239,8 +239,8 @@ mod d3d12 {
                 97 | 98 => F::BC7_UNORM_BLOCK,
                 99 => F::BC7_SRGB_BLOCK,
                 115 => F::A4R4G4B4_UNORM_PACK16,
-                44 | 45 | 46 | 47 => F::D24_UNORM_S8_UINT,
-                19 | 20 | 21 | 22 => F::D32_SFLOAT_S8_UINT,
+                44..=47 => F::D24_UNORM_S8_UINT,
+                19..=22 => F::D32_SFLOAT_S8_UINT,
                 _ => return None,
             }
             .as_raw(),
@@ -438,7 +438,7 @@ fn main() {
 
     // Classes: name -> (count, examples).
     let mut classes: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
-    let mut add = |classes: &mut BTreeMap<String, (usize, Vec<String>)>, c: String, ex: String| {
+    let add = |classes: &mut BTreeMap<String, (usize, Vec<String>)>, c: String, ex: String| {
         let e = classes.entry(c).or_default();
         e.0 += 1;
         if e.1.len() < 4 {

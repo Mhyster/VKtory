@@ -19,7 +19,7 @@ pub fn dxgi(f: u32, depth_ok: bool) -> Option<(F, u32)> {
         15 | 17 => (F::R32G32_UINT, 8),
         16 => (F::R32G32_SFLOAT, 8),
         18 => (F::R32G32_SINT, 8),
-        19 | 20 | 21 | 22 => (F::D32_SFLOAT_S8_UINT, 8),
+        19..=22 => (F::D32_SFLOAT_S8_UINT, 8),
         23 | 25 => (F::A2B10G10R10_UINT_PACK32, 4),
         24 => (F::A2B10G10R10_UNORM_PACK32, 4),
         26 => (F::B10G11R11_UFLOAT_PACK32, 4),
@@ -40,7 +40,7 @@ pub fn dxgi(f: u32, depth_ok: bool) -> Option<(F, u32)> {
         43 => (F::R32_SINT, 4),
         // D24_UNORM_S8_UINT and its views: RADV offers no D24S8 (AMD hardware has none);
         // D32_SFLOAT_S8_UINT is the depth/stencil format it does offer (bytes: the console's).
-        44 | 45 | 46 | 47 => (F::D32_SFLOAT_S8_UINT, 4),
+        44..=47 => (F::D32_SFLOAT_S8_UINT, 4),
         48 | 50 => (F::R8G8_UINT, 2),
         49 => (F::R8G8_UNORM, 2),
         51 => (F::R8G8_SNORM, 2),

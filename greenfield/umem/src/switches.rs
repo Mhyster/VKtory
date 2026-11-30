@@ -67,12 +67,12 @@ impl Switch {
         self.get() != 0
     }
 
-    /// Sets the switch from text; returns the old value, or Err when the text doesn't parse.
-    pub fn set(&self, text: &str) -> Result<u64, ()> {
-        let new = self.parse(text).ok_or(())?;
+    /// Sets the switch from text; returns the old value, or None when the text doesn't parse.
+    pub fn set(&self, text: &str) -> Option<u64> {
+        let new = self.parse(text)?;
         let old = self.get();
         self.v.store(new, Relaxed);
-        Ok(old)
+        Some(old)
     }
 }
 
@@ -85,7 +85,7 @@ pub fn apply_line(all: &[&[&Switch]], line: &str) -> Result<(&'static str, u64, 
     let (name, value) = line.split_once('=').ok_or_else(|| format!("{line:?}: no NAME=VALUE"))?;
     let (name, value) = (name.trim(), value.trim());
     let s = all.iter().flat_map(|a| a.iter()).find(|s| s.name == name).ok_or_else(|| format!("{name}: not a runtime switch (toggles.txt runtime column)"))?;
-    let old = s.set(value).map_err(|()| format!("{name}={value}: not a number"))?;
+    let old = s.set(value).ok_or_else(|| format!("{name}={value}: not a number"))?;
     Ok((s.name, old, s.get()))
 }
 

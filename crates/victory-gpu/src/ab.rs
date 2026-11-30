@@ -10,6 +10,10 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::OnceLock;
 
 struct Asked {
+    // FIXME: never read. Nothing advances the phases (nothing stores to `BITS`), so VICTORY_AB holds
+    // every switch it names off for the whole run instead of alternating. Restore the phase step
+    // or remove the toggle (rule 2).
+    #[allow(dead_code)]
     seconds: f64,
     switches: Vec<String>,
 }

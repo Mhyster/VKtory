@@ -140,7 +140,7 @@ impl VulkanBackend {
                 if crate::fmt::is_bc(fmt) {
                     self.clear_compressed(image, desc, mips, layers)?;
                 } else {
-                    self.record_setup(|d, cb| unsafe {
+                    self.record_setup(|d, cb| {
                         if is_depth {
                             d.dev.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &clear_depth, &[range]);
                         } else {
@@ -233,12 +233,12 @@ impl VulkanBackend {
     /// `targets_at[address] = id`, with the ids' counts (`target_ids`) kept.
     pub(crate) fn target_at(&mut self, address: u64, id: u64) {
         *self.target_ids.entry(id).or_insert(0) += 1;
-        if let Some(old) = self.targets_at.insert(address, id) {
-            if let Some(n) = self.target_ids.get_mut(&old) {
-                *n -= 1;
-                if *n == 0 {
-                    self.target_ids.remove(&old);
-                }
+        if let Some(old) = self.targets_at.insert(address, id)
+            && let Some(n) = self.target_ids.get_mut(&old)
+        {
+            *n -= 1;
+            if *n == 0 {
+                self.target_ids.remove(&old);
             }
         }
     }

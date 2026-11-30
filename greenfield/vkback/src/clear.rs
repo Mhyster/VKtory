@@ -122,12 +122,12 @@ impl crate::VulkanBackend {
         // The value as vkd3d-proton converts it for the view's format. `clear_convert` off
         // (VKB_CLEAR_CONVERT=0) passes the float bits as before, for A/B runs.
         let c = if self.clear_convert { color_value(view_fmt, color) } else { vk::ClearColorValue { float32: color } };
-        if let Some(r) = sub.as_ref().ok().and_then(|s| clip(rects, s.5)) {
-            if self.clear_rects(cb, &t, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c }, &r, false) {
-                self.dirty = true;
-                self.sync_op(|| format!("clear rtv rects {:#x}", t.resource));
-                return;
-            }
+        if let Some(r) = sub.as_ref().ok().and_then(|s| clip(rects, s.5))
+            && self.clear_rects(cb, &t, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c }, &r, false)
+        {
+            self.dirty = true;
+            self.sync_op(|| format!("clear rtv rects {:#x}", t.resource));
+            return;
         }
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(layers);
         unsafe { self.vk.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &c, &[range]) };
@@ -158,12 +158,12 @@ impl crate::VulkanBackend {
         let sub = self.target_sub(&t);
         let (mip, layer, layers) = sub.as_ref().map_or((0, 0, 1), |&(_, _, m, l, n, ..)| (m, l, n));
         let c = vk::ClearDepthStencilValue { depth, stencil: u32::from(stencil) };
-        if let Some(r) = sub.as_ref().ok().and_then(|s| clip(rects, s.5)) {
-            if self.clear_rects(cb, &t, aspect, vk::ClearValue { depth_stencil: c }, &r, stencil_fmt) {
-                self.dirty = true;
-                self.sync_op(|| format!("clear dsv rects {:#x}", t.resource));
-                return;
-            }
+        if let Some(r) = sub.as_ref().ok().and_then(|s| clip(rects, s.5))
+            && self.clear_rects(cb, &t, aspect, vk::ClearValue { depth_stencil: c }, &r, stencil_fmt)
+        {
+            self.dirty = true;
+            self.sync_op(|| format!("clear dsv rects {:#x}", t.resource));
+            return;
         }
         let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(layers);
         unsafe { self.vk.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &c, &[range]) };

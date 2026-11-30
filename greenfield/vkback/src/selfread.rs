@@ -23,6 +23,8 @@ struct Site {
 
 impl Site {
     const fn new(name: &'static str) -> Site {
+        // Each use of the constant is a new atomic (the usual way to fill fields in a const fn).
+        #[allow(clippy::declare_interior_mutable_const)]
         const Z: AtomicU64 = AtomicU64::new(0);
         Site { name, calls: Z, ns: Z, slow: Z, slow_ns: Z, minflt: Z, majflt: Z }
     }
@@ -116,7 +118,7 @@ pub fn line() -> Option<String> {
         })
         .collect();
     let mut by = BY_LABEL.with(|b| std::mem::take(&mut *b.borrow_mut()));
-    by.sort_by(|a, b| (b.2, b.1).cmp(&(a.2, a.1)));
+    by.sort_by_key(|e| std::cmp::Reverse((e.2, e.1)));
     let labels: Vec<String> = by.iter().take(8).map(|(l, mi, ma)| format!("{l} {ma} major {mi} minor")).collect();
     Some(format!("  reads of own memory since the last line: {}\n  renderer faults by the profile label ending next: {}", parts.join("; "), labels.join(", ")))
 }
