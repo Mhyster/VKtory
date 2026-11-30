@@ -22,3 +22,6 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 [dev-dependencies]
 # Only for the check that the t255 layout matches the translator (tests::slot_tables_match_the_translator).
 victory-shader = { path = "../../crates/victory-shader" }
+
+[lints]
+workspace = true
