@@ -48,91 +48,8 @@ use crate::*;
 use std::sync::{Arc, Condvar, Mutex};
 
 /// All 9 bindings a slot can write in `dbuf0`: 0..=6 at `index`, plus 4 and 5 at `index + RAW_TWIN`.
-pub(crate) const ALL_BINDINGS: u16 = 0x1ff;
-
-/// Per-slot bitmask of bindings in `dbuf0` that may hold a non-null descriptor (`0..RAW_TWIN`).
-///
-/// Reference & invalidation rules (`AGENTS.md` rule 17):
-/// - `victory-gpu` (`HostHeap::make_at` / `null_for`) wrote one D3D12 descriptor per slot; `vkback`
-///   fans a console slot across 9 Vulkan descriptor-buffer bindings (`0..=6` at `index`, plus
-///   `4`/`5` at `index + RAW_TWIN`), so tracking which bindings were written skips redundant null
-///   writes to bindings that still hold `null_blobs[b]`.
-/// - Startup state: `null_fill` initializes every slot across all 9 bindings to
-///   `null_blobs[b]`, and `use_direct_descriptors` copies `dbuf0` byte-for-byte,
-///   so initial mask `0` matches `dbuf0`.
-/// - Marking: every non-null descriptor write to `dbuf0` ORs its binding bits via `queue_desc`
-///   (-> `aside_mark_desc`) or `run_job` (`BufJob::write_mask`).
-/// - Clearing: bits clear only when `write_null_slot` (-> `aside_null_slot`)
-///   queues `Job::Null` for all dirty bits, or when a synchronous `BufJob` fails
-///   (`Located::Uncommitted` / `Located::Short`) and nulls `j.null_mask`.
-/// - Fallback: any `index >= RAW_TWIN` returns `ALL_BINDINGS` (`0x1ff`), never skipping a null write.
-/// - Enforced: `queue_write` reports a write to `dbuf0` that comes neither from `queue_desc` nor from a
-///   descriptor job (`queue_write_raw`), so a new writer that would bypass the marks is caught loudly.
-#[derive(Default)]
-pub(crate) struct SlotMasks {
-    bits: Vec<u16>,
-}
-
-impl SlotMasks {
-    #[inline]
-    fn bit_of(binding: u32, index: u32) -> Option<(u32, u16)> {
-        if index < crate::RAW_TWIN {
-            (binding < 7).then_some((index, 1u16 << binding))
-        } else {
-            let slot = index - crate::RAW_TWIN;
-            if slot < crate::RAW_TWIN {
-                match binding {
-                    4 => Some((slot, 1 << 7)),
-                    5 => Some((slot, 1 << 8)),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        }
-    }
-
-    #[inline]
-    fn mark(&mut self, index: u32, mask: u16) {
-        if mask == 0 || index >= crate::RAW_TWIN {
-            return;
-        }
-        if self.bits.is_empty() {
-            self.bits.resize(crate::RAW_TWIN as usize, 0);
-        }
-        self.bits[index as usize] |= mask;
-    }
-
-    #[inline]
-    fn mark_desc(&mut self, binding: u32, index: u32) {
-        if let Some((slot, bit)) = Self::bit_of(binding, index) {
-            self.mark(slot, bit);
-        }
-    }
-
-    #[inline]
-    fn get(&self, index: u32) -> u16 {
-        if index >= crate::RAW_TWIN {
-            return ALL_BINDINGS;
-        }
-        self.bits.get(index as usize).copied().unwrap_or(0)
-    }
-
-    #[inline]
-    fn take(&mut self, index: u32) -> u16 {
-        if index >= crate::RAW_TWIN {
-            return ALL_BINDINGS;
-        }
-        self.bits.get_mut(index as usize).map_or(0, std::mem::take)
-    }
-
-    #[inline]
-    fn clear(&mut self, index: u32) {
-        if let Some(m) = self.bits.get_mut(index as usize) {
-            *m = 0;
-        }
-    }
-}
+/// Per-slot dirty masks live co-located with `FLAG_*` in [`crate::slotcache::SlotFlags`].
+pub(crate) const ALL_BINDINGS: u16 = crate::slotcache::DIRTY_ALL;
 
 /// Calls `f(binding, slot_index)` for each binding set in `mask`.
 #[inline]
@@ -496,8 +413,6 @@ pub(crate) struct Aside {
     failed: bool,
     /// Issues of the jobs run at the join, merged at the next `aside_begin`.
     notes: Notes,
-    /// Bindings written non-null per slot in `dbuf0` (`0..RAW_TWIN`).
-    dirty: SlotMasks,
 }
 
 impl Aside {
@@ -509,10 +424,9 @@ impl Aside {
         self.collecting
     }
 
-    /// Takes `index`'s dirty mask and collects a fused `Job::Null` when collecting; returns `Some(mask)`
-    /// only when there is work to run immediately (`collecting == false`), or `None` for no-op / collected.
-    fn collect_null(&mut self, index: u32, stride_entry: Option<u32>) -> Option<u16> {
-        let mask = self.dirty.take(index);
+    /// Collects a fused `Job::Null` when collecting; returns `Some(mask)` only when there is work
+    /// to run immediately (`collecting == false`), or `None` for no-op / collected.
+    fn collect_null(&mut self, index: u32, mask: u16, stride_entry: Option<u32>) -> Option<u16> {
         if mask == 0 && stride_entry.is_none() {
             return None;
         }
@@ -644,7 +558,7 @@ impl VulkanBackend {
 
     /// Queues a write the GPU performs in command order. Not for the resource descriptor buffer
     /// (`dbuf0`): its writes go through `queue_desc` or a descriptor job, which keep the per-slot
-    /// dirty-binding marks (`SlotMasks`) that `write_null_slot` relies on; one here is reported.
+    /// dirty-binding marks in `SlotFlags` that `write_null_slot` relies on; one here is reported.
     pub(crate) fn queue_write(&mut self, buf: vk::Buffer, off: u64, bytes: &[u8]) {
         if buf == self.dbuf0.buf {
             umem::loud::invariant("resource descriptor buffer written past the dirty-binding marks", || format!("+{off:#x} len {}: use queue_desc or a descriptor job", bytes.len()));
@@ -652,16 +566,15 @@ impl VulkanBackend {
         self.queue_write_raw(buf, off, bytes);
     }
 
-    #[inline]
-    pub(crate) fn aside_mark_desc(&self, binding: u32, index: u32) {
-        self.aside.borrow_mut().dirty.mark_desc(binding, index);
-    }
-
-    /// Takes `index`'s dirty-binding mask and pushes a null job (with optional stride+address
-    /// update) in one borrow, skipping collection entirely when nothing is dirty or owed.
+    /// Takes `index`'s dirty-binding mask from `slot_flags` and pushes a null job (with optional
+    /// stride+address update), skipping `aside` entirely when nothing is dirty or owed.
     pub(crate) fn aside_null_slot(&mut self, index: u32, stride_entry: Option<u32>) {
-        let mask = self.aside.borrow_mut().collect_null(index, stride_entry);
-        if let Some(mask) = mask {
+        let mask = self.slot_flags.take_dirty(index);
+        if mask == 0 && stride_entry.is_none() {
+            return;
+        }
+        let immediate = self.aside.borrow_mut().collect_null(index, mask, stride_entry);
+        if let Some(mask) = immediate {
             self.desc_job(Job::Null { index, mask, stride_entry });
         }
     }
@@ -673,15 +586,12 @@ impl VulkanBackend {
 
     /// `desc_job`; `now`: run here even while collecting (its bytes are still collected, in order).
     pub(crate) fn run_job(&mut self, mut job: Job, now: bool) -> Located {
-        {
-            let mut a = self.aside.borrow_mut();
-            if let Job::Buf(ref mut b) = job {
-                b.null_mask = a.dirty.get(b.index);
-                a.dirty.mark(b.index, b.write_mask());
-            }
-            if !now && a.collect(job) {
-                return Located::Yes;
-            }
+        if let Job::Buf(ref mut b) = job {
+            b.null_mask = self.slot_flags.dirty_mask(b.index);
+            self.slot_flags.mark_dirty(b.index, b.write_mask());
+        }
+        if !now && self.aside.borrow_mut().collect(job) {
+            return Located::Yes;
         }
         // The order rule's check (audit A0): a job run here while the helper still has a batch can
         // be overwritten by that batch's older bytes for the same slot. (A `now` job while
@@ -715,7 +625,7 @@ impl VulkanBackend {
         if r != Located::Yes
             && let Job::Buf(ref b) = job
         {
-            self.aside.borrow_mut().dirty.clear(b.index);
+            self.slot_flags.clear_dirty(b.index);
         }
         let mut a = self.aside.borrow_mut();
         if a.ctx.is_none() {
@@ -901,30 +811,6 @@ mod tests {
     }
 
     #[test]
-    fn slot_masks_track_dirty_bindings_and_twins() {
-        let mut m = SlotMasks::default();
-        assert_eq!(m.get(5), 0);
-        assert_eq!(m.take(5), 0);
-
-        // Normal bindings 0..6 and twin bindings 4/5 at index + RAW_TWIN.
-        m.mark_desc(0, 5);
-        m.mark_desc(4, 5 + crate::RAW_TWIN);
-        m.mark_desc(5, 5 + crate::RAW_TWIN);
-        assert_eq!(m.get(5), (1 << 0) | (1 << 7) | (1 << 8));
-        assert_eq!(m.take(5), (1 << 0) | (1 << 7) | (1 << 8));
-        assert_eq!(m.get(5), 0);
-
-        m.mark(7, 1 << 4);
-        assert_eq!(m.get(7), 1 << 4);
-        m.clear(7);
-        assert_eq!(m.get(7), 0);
-
-        // Above RAW_TWIN: conservative fallback returns ALL_BINDINGS.
-        assert_eq!(m.get(crate::RAW_TWIN), ALL_BINDINGS);
-        assert_eq!(m.take(crate::RAW_TWIN + 42), ALL_BINDINGS);
-    }
-
-    #[test]
     fn buf_job_write_mask_and_null_bindings() {
         let srv = BufJob { index: 10, kind: 0, cbv: false, twin: true, addr: 0x1000, len: 64, texel: None, entry: None, null_mask: 0 };
         assert_eq!(srv.write_mask(), (1 << 4) | (1 << 7));
@@ -950,16 +836,17 @@ mod tests {
     #[test]
     fn collect_null_and_stride_writes_fuse_or_skip_empty() {
         let mut a = Aside { collecting: true, ..Default::default() };
+        let mut flags = crate::slotcache::SlotFlags::new(1 << 21);
         // Clean slot with no stride update pushes nothing.
-        assert_eq!(a.collect_null(5, None), None);
+        assert_eq!(a.collect_null(5, flags.take_dirty(5), None), None);
         assert!(a.jobs.is_empty());
 
         // Clean slot with owed stride zero or addr==0 entry collects a single fused Job::Null.
-        assert_eq!(a.collect_null(5, Some(0x8000_0004)), None);
-        a.dirty.mark_desc(4, 5);
-        assert_eq!(a.collect_null(5, Some(0)), None);
-        a.dirty.mark_desc(6, 6);
-        assert_eq!(a.collect_null(6, None), None);
+        assert_eq!(a.collect_null(5, flags.take_dirty(5), Some(0x8000_0004)), None);
+        flags.mark_desc(4, 5);
+        assert_eq!(a.collect_null(5, flags.take_dirty(5), Some(0)), None);
+        flags.mark_desc(6, 6);
+        assert_eq!(a.collect_null(6, flags.take_dirty(6), None), None);
         assert!(matches!(
             a.jobs.as_slice(),
             [

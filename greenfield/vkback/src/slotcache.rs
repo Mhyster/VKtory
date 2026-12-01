@@ -216,58 +216,133 @@ pub const FLAG_BUFFER: u8 = 1 << 1;
 pub const FLAG_IMAGE: u8 = 1 << 2;
 pub const FLAG_RETRY: u8 = 1 << 3;
 
-/// Packed 4-bit per-slot flags (`FLAG_*`): 1 MiB for 2^21 slots so `slot_reset`, `write_slot`,
-/// `slot_exit` and `slot_read_at` hit one byte instead of multiple maps or separate bit arrays.
+/// All 9 bindings a slot can write in `dbuf0`: 0..=6 at `index`, plus 4 and 5 at `index + RAW_TWIN`.
+pub const DIRTY_ALL: u16 = 0x1ff;
+const FLAG_SHIFT: u32 = 9;
+
+/// Co-located per-slot state (2 bytes/slot = 4 MiB for 2^21 slots, 32 slots per cache line):
+/// - bits `0..=8`: dirty descriptor-binding mask in `dbuf0` (bindings `0..=6`, plus twin `4`/`5`),
+/// - bits `9..=12`: 4-bit flags (`FLAG_HOOK | FLAG_BUFFER | FLAG_IMAGE | FLAG_RETRY`).
+///
+/// Reference & invalidation rules (`AGENTS.md` rule 17):
+/// - `victory-gpu` (`HostHeap::make_at` / `null_for`) writes one D3D12 descriptor per slot;
+///   `vkback` fans a console slot across 9 Vulkan descriptor-buffer bindings (`0..=6` at `index`,
+///   plus `4`/`5` at `index + RAW_TWIN`), so tracking which bindings were written skips redundant
+///   null writes to bindings that still hold `null_blobs[b]`.
+/// - Startup state: `null_fill` initializes every slot across all 9 bindings to `null_blobs[b]`,
+///   and `use_direct_descriptors` copies `dbuf0` byte-for-byte, so initial dirty mask `0` matches
+///   `dbuf0`.
+/// - Marking: every non-null descriptor write to `dbuf0` ORs its binding bits via `queue_desc`
+///   (`mark_desc`) or `run_job` (`mark_dirty` with `BufJob::write_mask`).
+/// - Clearing: bits clear only when `aside_null_slot` (`take_dirty`) queues `Job::Null` for all
+///   dirty bits, or when a synchronous `BufJob` fails (`Located::Uncommitted` / `Located::Short`)
+///   and nulls `null_mask` (`clear_dirty`).
+/// - Fallback: any `index >= RAW_TWIN` returns `DIRTY_ALL`, never skipping a null write.
+/// - Enforced: `queue_write` reports any write to `dbuf0` that bypasses `queue_desc` and
+///   descriptor jobs (`queue_write_raw`).
 pub struct SlotFlags {
-    nibbles: Box<[u8]>,
+    slots: Box<[u16]>,
 }
 
 impl SlotFlags {
     pub fn new(count: u64) -> Self {
-        Self { nibbles: vec![0u8; count.div_ceil(2) as usize].into_boxed_slice() }
+        Self { slots: vec![0u16; count as usize].into_boxed_slice() }
     }
 
     #[inline]
     pub fn set(&mut self, index: u32, mask: u8) {
-        let idx = (index >> 1) as usize;
-        if let Some(b) = self.nibbles.get_mut(idx) {
-            let shift = (index & 1) << 2;
-            *b |= (mask & 0x0f) << shift;
+        if let Some(slot) = self.slots.get_mut(index as usize) {
+            *slot |= u16::from(mask & 0x0f) << FLAG_SHIFT;
         }
     }
 
     #[inline]
     pub fn has(&self, index: u32, mask: u8) -> bool {
-        let idx = (index >> 1) as usize;
-        self.nibbles.get(idx).is_some_and(|&b| ((b >> ((index & 1) << 2)) & mask) != 0)
+        self.slots.get(index as usize).is_some_and(|&s| (((s >> FLAG_SHIFT) as u8) & mask) != 0)
     }
 
     #[inline]
     pub fn clear(&mut self, index: u32, mask: u8) -> bool {
-        let idx = (index >> 1) as usize;
-        let Some(b) = self.nibbles.get_mut(idx) else { return false };
-        let shift = (index & 1) << 2;
-        let m = (mask & 0x0f) << shift;
-        let was = *b & m != 0;
-        *b &= !m;
+        let Some(slot) = self.slots.get_mut(index as usize) else { return false };
+        let m = u16::from(mask & 0x0f) << FLAG_SHIFT;
+        let was = *slot & m != 0;
+        *slot &= !m;
         was
     }
 
     #[inline]
     pub fn take_bits(&mut self, index: u32, mask: u8) -> u8 {
-        let idx = (index >> 1) as usize;
-        let Some(b) = self.nibbles.get_mut(idx) else { return 0 };
-        let shift = (index & 1) << 2;
+        let Some(slot) = self.slots.get_mut(index as usize) else { return 0 };
         let m = mask & 0x0f;
-        let prev = (*b >> shift) & m;
-        *b &= !(m << shift);
+        let prev = ((*slot >> FLAG_SHIFT) as u8) & m;
+        *slot &= !(u16::from(m) << FLAG_SHIFT);
         prev
+    }
+
+    /// Marks dirty `dbuf0` binding bits for `index` (`0..RAW_TWIN`).
+    #[inline]
+    pub fn mark_dirty(&mut self, index: u32, mask: u16) {
+        if let Some(slot) = self.slots.get_mut(index as usize) {
+            *slot |= mask & DIRTY_ALL;
+        }
+    }
+
+    /// Marks the dirty bit for a single `(binding, index)` write into `dbuf0`
+    /// (including raw-twin bindings `4`/`5` at `index + RAW_TWIN`).
+    #[inline]
+    pub fn mark_desc(&mut self, binding: u32, index: u32) {
+        let (slot, bit) = if index < crate::RAW_TWIN {
+            if binding >= 7 {
+                return;
+            }
+            (index, 1u16 << binding)
+        } else {
+            let s = index - crate::RAW_TWIN;
+            if s >= crate::RAW_TWIN {
+                return;
+            }
+            match binding {
+                4 => (s, 1u16 << 7),
+                5 => (s, 1u16 << 8),
+                _ => return,
+            }
+        };
+        self.mark_dirty(slot, bit);
+    }
+
+    /// Returns the dirty-binding mask for `index` (`DIRTY_ALL` conservatively when `index >= RAW_TWIN`).
+    #[inline]
+    pub fn dirty_mask(&self, index: u32) -> u16 {
+        if index >= crate::RAW_TWIN {
+            return DIRTY_ALL;
+        }
+        self.slots.get(index as usize).map_or(DIRTY_ALL, |&s| s & DIRTY_ALL)
+    }
+
+    /// Reads and clears the dirty-binding mask for `index`, leaving `FLAG_*` untouched.
+    #[inline]
+    pub fn take_dirty(&mut self, index: u32) -> u16 {
+        if index >= crate::RAW_TWIN {
+            return DIRTY_ALL;
+        }
+        let Some(slot) = self.slots.get_mut(index as usize) else { return DIRTY_ALL };
+        let prev = *slot & DIRTY_ALL;
+        *slot &= !DIRTY_ALL;
+        prev
+    }
+
+    /// Clears the dirty-binding mask for `index`, leaving `FLAG_*` untouched.
+    #[inline]
+    pub fn clear_dirty(&mut self, index: u32) {
+        if let Some(slot) = self.slots.get_mut(index as usize) {
+            *slot &= !DIRTY_ALL;
+        }
     }
 }
 
 #[cfg(test)]
 mod bits_tests {
-    use super::{FLAG_BUFFER, FLAG_HOOK, FLAG_IMAGE, FLAG_RETRY, Paged, SlotFlags};
+    use super::{DIRTY_ALL, FLAG_BUFFER, FLAG_HOOK, FLAG_IMAGE, FLAG_RETRY, Paged, SlotFlags};
 
     #[test]
     fn slot_flags_even_odd_and_take() {
@@ -286,6 +361,34 @@ mod bits_tests {
         assert!(f.clear((1 << 21) - 1, FLAG_HOOK));
         assert!(!f.has(1 << 21, FLAG_HOOK));
         assert!(!f.clear(1 << 21, FLAG_HOOK));
+    }
+
+    #[test]
+    fn slot_flags_dirty_masks_and_twins_preserve_flags() {
+        let mut f = SlotFlags::new(1 << 21);
+        assert_eq!(f.dirty_mask(5), 0);
+        assert_eq!(f.take_dirty(5), 0);
+
+        // Normal bindings 0..6 and twin bindings 4/5 at index + RAW_TWIN coexist with FLAG_*.
+        f.set(5, FLAG_IMAGE | FLAG_HOOK);
+        f.mark_desc(0, 5);
+        f.mark_desc(4, 5 + crate::RAW_TWIN);
+        f.mark_desc(5, 5 + crate::RAW_TWIN);
+        assert_eq!(f.dirty_mask(5), (1 << 0) | (1 << 7) | (1 << 8));
+        assert_eq!(f.take_dirty(5), (1 << 0) | (1 << 7) | (1 << 8));
+        assert_eq!(f.dirty_mask(5), 0);
+        assert!(f.has(5, FLAG_IMAGE) && f.has(5, FLAG_HOOK));
+
+        f.mark_dirty(7, 1 << 4);
+        f.set(7, FLAG_BUFFER);
+        assert_eq!(f.dirty_mask(7), 1 << 4);
+        f.clear_dirty(7);
+        assert_eq!(f.dirty_mask(7), 0);
+        assert!(f.has(7, FLAG_BUFFER));
+
+        // Above RAW_TWIN: conservative fallback returns DIRTY_ALL.
+        assert_eq!(f.dirty_mask(crate::RAW_TWIN), DIRTY_ALL);
+        assert_eq!(f.take_dirty(crate::RAW_TWIN + 42), DIRTY_ALL);
     }
 
     #[test]
