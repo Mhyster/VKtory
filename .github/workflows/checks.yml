@@ -1,0 +1,64 @@
+# The checks that need no GPU, Proton or title: native unit tests, the vkback policy test and the
+# asset policy. The checks that need the reference machine (on-card tests, the validation run,
+# performance runs, screenshots) are not covered here; see docs/AGENTS.md rules 27 and 30.
+name: checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Fewer debug symbols: smaller caches, faster links. Tests behave the same.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  asset-policy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # The version, targets and components pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo xtask policy (nothing from the title is committed)
+        run: cargo xtask policy
+
+  crates:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # victory-pe, victory-loader and victory-hle are left out: they only build or pass for the
+      # Windows target (see .agents/skills/testing-vktory-changes).
+      - name: Unit tests of the native crates
+        run: >
+          cargo test --locked -j 6
+          -p victory-core -p victory-formats -p victory-shader -p xtask
+          -p victory-gpu -p victory-pipeline -p victory-game
+
+  greenfield:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: glslc (vkback's build script compiles its helper shaders)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends glslc
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: greenfield
+      # --lib: umem's and vkback's integration tests (gpu.rs, *_probe.rs, vk_replay_cli.rs) need a GPU.
+      - name: Unit tests of umem, frame and vkback
+        working-directory: greenfield
+        run: cargo test --locked -j 6 -p umem -p frame -p vkback --lib
+      - name: vkback policy test (toggles, file sizes, commands through the tape)
+        working-directory: greenfield
+        run: cargo test --locked -j 6 -p vkback --test policy
