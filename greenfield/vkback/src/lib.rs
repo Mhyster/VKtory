@@ -26,6 +26,7 @@ pub mod shader;
 pub mod viewdesc;
 pub mod live;
 pub mod switches;
+mod triggers;
 mod remade;
 mod selfread;
 pub mod present;
@@ -2723,6 +2724,10 @@ impl VulkanBackend {
         let lim = &self.d.limits;
         let mut ext = if merged { self.pass_open.as_ref().unwrap().2 } else { vk::Extent2D { width: lim.max_framebuffer_width, height: lim.max_framebuffer_height } };
         if !merged {
+            // The render area is the smallest extent of all targets, as vkd3d-proton (command.c:15282-15304: the
+            // device's largest framebuffer, then the min over every RTV and the DSV). D3D lets targets of different
+            // sizes be bound together; letting the last one decide made the area larger than a smaller view
+            // (VUID-VkRenderingInfo-pNext-06079/-06080, issue #37).
             for t in &self.rec.targets { if !self.touched.contains(&t.resource) { self.touched.push(t.resource); } }
             if let Some(d) = self.rec.depth_target && !self.touched.contains(&d.resource) { self.touched.push(d.resource); }
             let nt = self.rec.targets.len();
@@ -2735,7 +2740,7 @@ impl VulkanBackend {
                 }
                 match self.attach_view(&t) {
                     Ok((v, e, l)) => {
-                        ext = e;
+                        ext = vk::Extent2D { width: ext.width.min(e.width), height: ext.height.min(e.height) };
                         att_layers = att_layers.min(l);
                         colors[ncolors] = vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);
                         ncolors += 1;
@@ -2746,7 +2751,7 @@ impl VulkanBackend {
             if let Some(t) = self.rec.depth_target {
                 match self.attach_view(&t) {
                     Ok((v, e, l)) => {
-                        ext = e;
+                        ext = vk::Extent2D { width: ext.width.min(e.width), height: ext.height.min(e.height) };
                         att_layers = att_layers.min(l);
                         depth_att = Some(vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE));
                     }

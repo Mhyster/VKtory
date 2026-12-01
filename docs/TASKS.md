@@ -306,9 +306,8 @@ to translate or compile new shaders are exempt and reported separately.
     `VkRayTracingPipelineCreateInfoKHR-layout-03428`); owner "Descriptor heap as one array, not seven typed ones".
   - A 128 GiB buffer; the device maximum is 4 GiB (`VkBufferCreateInfo-size-06409`).
   - A colour attachment whose view format differs from the pipeline's (`B10G11R11_UFLOAT` view, `A2B10G10R10_UNORM`
-    pipeline: `vkCmdDraw-dynamicRenderingUnusedAttachments-08910`) and a 2560x1440 render area over a 1280x720 view
-    (`VkRenderingInfo-pNext-06079`, `-06080`), issue #37. Seen on: 73ee0ab (RX 6800 XT, not the house scene);
-    06079/06080 also on a reference-card house run (bb34500).
+    pipeline: `vkCmdDraw-dynamicRenderingUnusedAttachments-08910`), issue #37. Seen on: 73ee0ab (RX 6800 XT, not the
+    house scene).
   - Thread safety: `vkDeviceWaitIdle` on the live thread (teardown, swapchain recreate: `present.rs`, `lib.rs`) while
     umem's bind thread is in `vkQueueBindSparse` (`UNASSIGNED-Threading-MultipleThreads-Write`, issue #38). Making the
     bind thread wait can hang (queued work waits on the binds); waiting on the live thread's own fences instead of

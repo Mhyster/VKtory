@@ -3,7 +3,7 @@
 //! in between and the same streaming state.
 //!
 //! A switch starts from its environment variable (read on first use) and can be set later through
-//! `<VKB_LIVE_SHOT>.toggle` (vkback live.rs, `vkback::switches::apply`). Reading one is a relaxed
+//! `<VKB_LIVE_SHOT>.toggle` (vkback live.rs, `vkback::switches::apply_lines`). Reading one is a relaxed
 //! atomic load, cheap enough for a per-draw check.
 //!
 //! Adding a switch (owner of the A/B):

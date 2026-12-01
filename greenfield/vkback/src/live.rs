@@ -229,6 +229,8 @@ pub struct Live {
     rdc_on: bool,
     /// `<shot>.toggle`: runtime switches set mid-run (switches.rs).
     toggles: crate::switches::Toggles,
+    /// Debug trigger files, polled off the renderer thread (triggers.rs).
+    triggers: crate::triggers::Triggers,
     /// `<shot>.gpuprof`: 1 while the profiled frame records (gpuprof.rs).
     gpuprof: bool,
     /// Frame flight recorder (frec.rs): one record per present.
@@ -350,6 +352,7 @@ impl Live {
             present_hint: None,
             rdc_on: false,
             toggles: Default::default(),
+            triggers: crate::triggers::Triggers::new(crate::triggers::base()),
             gpuprof: false,
             frec: crate::frec::Rec::new(),
             frec_window: false,
