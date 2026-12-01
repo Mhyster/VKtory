@@ -103,3 +103,63 @@ An image is let go only when `naming` (slot_set's per-index count) is 0 and the 
   descriptor shows would be kept, not freed. Never hit in l1 ("image let go idle while descriptors show it" 0).
 - Root descriptors: D3D12 root descriptors are buffers only, never textures. n/a.
 - texback jobs: they look the image up by id at record time and skip a missing one. Covered.
+
+## Each line its own memory: VRAM textures no longer wait for GTT (2026-12-01)
+
+- **Cause (code read).** `room_for_textures` (the VRAM decision of `texture_place`, as its doc says) asked
+  `v < 0 && g < 0`: a full GTT refused VRAM textures with the card under its line. GTT is mostly title memory
+  (a player's session: GTT 13.3 of 15.4 GB with 0.5 GB of it textures), so the refusals came while the image
+  arena held 4.8 GB free in its blocks. `let_go_idle` took `ov.max(og)` and let go VRAM textures for GTT's line,
+  which gives no GTT back; the session let go 381,786 and refused 1,175,026 refills. Now the VRAM decision reads
+  the card's line only, and the sweep runs per line over the textures in that line's memory (`let_go_from`,
+  `Life::gtt` tells them apart).
+- **Measured (solid for the refusals, one pair; RX 9070 XT 16 GB, Ryzen 5 9600X, 30 GB, Mesa 26.3.1, the player's
+  own save loaded and left standing, 180 s after a 120 s load, `VKB_GTT_BUDGET_GB=10` to put GTT over its line):
+  refused (VRAM budget) 22,000,460 -> 289,311; VRAM in use 9.7 -> 11.9 GB; fps 28.8 -> 28.6 (noise).
+- **Without GTT pressure (two pairs, same scene):** fps 27.1/28.2 -> 27.2/29.1 (noise). Textures spilled to GTT
+  stayed there (spilled 45k/39k -> 148k/139k, GTT 9.5 -> 11 GB): before, letting go a GTT texture for the
+  card's line made it again in VRAM at its next use, by accident. So `back_to_vram` does it on purpose: with the
+  card more than 7 % of its budget under its line, idle GTT textures are let go (64 MB every 30th present) and
+  made again in VRAM at their next use.
+- **With both (two interleaved pairs, another standing spot of the same save, no GTT pressure):** fps
+  24.6/24.5 -> 25.0/24.9, VRAM 12.0/11.7 -> 11.7/11.8 GB, no refusals and no spills on either side.
+
+## The GTT line counted the free bytes of GTT arena blocks as used: refusals for the rest of a session (2026-12-01)
+
+- **Cause (code read, solid).** `over_line` took the free bytes inside the image arena's blocks off the card's use,
+  not off GTT's. Arena blocks are not freed while the game runs, so a new GTT block (made while textures spilled)
+  that pushes GTT use past its line keeps it there: letting textures go adds their bytes to the blocks' free space
+  and leaves the heap's usage as it was, so the sweep cannot bring the line back under. With the card over its line
+  too, `texture_place` answers `Place::None` from then on and every refused texture's slot reads null (black).
+  Now both lines go through `past_line`, as the D3D12 path's `evict_unused` does for the card.
+- **Measured (one player run, RX 9070 XT 16 GB, Ryzen 7 9800X3D, 32 GB, Mesa 26.3, Series X, build e9759ee, bar
+  mission after ~20 min of free roam):** GTT 13,277 -> 13,525 MB with one new block, past its 86 % line of 13,388 MB
+  (budget 15,568 MB); GTT then stayed at exactly 13,525 MB for the rest of the run, while "refused past both lines"
+  went 0 -> 4,514 in the next stats window and 1,447,589 at the end; faces and parts of the world black. Four later
+  runs with the change (same PC, 11-29 min each): 0 refused past both lines, GTT up to 13.8 GB.
+- **How to spot it:** in the memory line, GTT use flat while "refused past both lines" climbs; the line now also
+  says how many MB of the arena's free space sit in GTT blocks (one player run on 69ea30b: 1,573 of 2,712 MB, with
+  GTT 13,517 of 15,662 MB, 48 MB past its line before that free space comes off).
+- **Not shown:** whether this is the whole "Black world after long sessions" (TASKS.md); it is one way to it.
+
+## The sweep's own cost: scanning every unnamed texture to let go two (2026-12-01)
+
+- **Measured (one player run, RX 9070 XT 16 GB, Ryzen 7 9800X3D, 32 GB, Mesa 26.3.1, Series X, build c94bfd0 =
+  31c20c7 + local diagnostics and CAS sharpening, ~6 min of free roam):** `tex: let go idle (sweep)` 17,189 ms over 7,289 sweeps (2.36 ms
+  each; 10-22 ms per 60 presents early, ~217 ms per 60 presents late), for ~17k textures let go in the whole run. In
+  the same run the renderer waited 4.3 s in all for remaps at presents, so the sweep cost the renderer more than the
+  remap waits. Memory line at the end: VRAM 11,291 of 14,507 MB (over its line, so the VRAM sweep ran at most
+  presents), 34-37k textures in GTT (~3 GB).
+- **Cause (code read, solid; reproduced outside the game).** `let_go` collected every unnamed texture (a clock read
+  each), sorted the idle ones, then skipped the ones in the other memory; the VRAM sweep thus sorted and skipped the
+  ~35k textures spilled to GTT at every present. The same walk in a standalone program over 35k GTT and 15k VRAM
+  entries: 3.7 ms a sweep (release build, same machine). The cost grows with what sits in GTT, not with what is let
+  go.
+- **How to spot it:** `tex: let go idle (sweep)` in the profile line well above a millisecond per sweep while the
+  memory line shows "let go idle" barely moving.
+- **After the change (idle.rs, an age queue per memory):** the same walk outside the game takes ~2 us, an
+  enter-and-remove pair ~75 ns against ~50 ns before. In the game, two player runs on the same PC and save, free roam,
+  not interleaved: before (c94bfd0, 237 stats windows) 30,466 ms over 13,260 sweeps, ~128 ms per 60 presents; after
+  (5b32ce3, the same sweep code, 206 windows) the label is never among the profile line's 24 costliest (the 24th:
+  median 4 ms per 60 presents), while textures were still let go (29,502 in the run). fps of the two runs is not
+  compared: different routes.

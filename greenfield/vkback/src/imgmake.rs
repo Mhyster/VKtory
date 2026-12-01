@@ -3,17 +3,35 @@
 
 use crate::*;
 
+/// The early returns of `make_linear_in_place`, in counter order. A device limit and a choice of ours
+/// both show up here; the names say what happened, not who is to blame (TASKS "count the reasons").
+pub(crate) const LINEAR_SKIP_REASONS: [&str; 18] = [
+    "not 2D", "render target", "MSAA", "array", "mips", "format unmapped", "depth or BC format",
+    "no texture info", "source not title memory", "info tiling/mips/layers", "title bytes short",
+    "no umem memory", "format features", "external query", "layout or memory", "create image failed",
+    "bind failed", "barrier failed",
+];
+
+/// Linear textures bound in place (`made`) and why the other attempts took a copying image instead: one counter
+/// per early return of `make_linear_in_place`, counted per attempt (the same texture can be attempted more than
+/// once), shown with the tiling counts (rule 32).
+#[derive(Default)]
+pub(crate) struct InPlace {
+    pub(crate) made: u64,
+    pub(crate) skips: [u64; LINEAR_SKIP_REASONS.len()],
+}
+
 impl VulkanBackend {
     pub(crate) fn make_image(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>) -> Result<Img, String> {
         // Past the VRAM line, a texture filled from title memory goes to GTT (`texture_place`, srclife.rs); taken here
         // so no other image takes it.
         let gtt_wanted = std::mem::take(&mut self.life.next_in_gtt);
-        if let Some(k) = key.filter(|_| self.live && self.linear_inplace) {
+        if let Some(k) = key.filter(|_| self.live) {
             let t0 = crate::tick::Tick::now();
             let made = self.make_linear_in_place(desc, k)?;
             self.pf("img:  linear in place (try)", t0);
             if let Some(img) = made {
-                self.tex_in_place += 1; self.arena.made(img.image, self.serial);
+                self.tex_in_place.made += 1; self.arena.made(img.image, self.serial);
                 return Ok(img);
             }
         }
@@ -140,7 +158,7 @@ impl VulkanBackend {
                 if crate::fmt::is_bc(fmt) {
                     self.clear_compressed(image, desc, mips, layers)?;
                 } else {
-                    self.record_setup(|d, cb| unsafe {
+                    self.record_setup(|d, cb| {
                         if is_depth {
                             d.dev.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &clear_depth, &[range]);
                         } else {
@@ -162,32 +180,61 @@ impl VulkanBackend {
     pub(crate) fn make_linear_in_place(&mut self, desc: &ResourceDesc, k: frame::texture::TexKey) -> Result<Option<Img>, String> {
         const TARGET: u32 = 1 | 2;
         const UNORDERED: u32 = 4;
-        if desc.dimension != 3 || desc.flags & TARGET != 0 || desc.samples > 1 || desc.depth_or_array > 1 || desc.mip_levels() > 1 {
-            return Ok(None);
-        }
+        if desc.dimension != 3 { self.tex_in_place.skips[0] += 1; return Ok(None); }
+        if desc.flags & TARGET != 0 { self.tex_in_place.skips[1] += 1; return Ok(None); }
+        if desc.samples > 1 { self.tex_in_place.skips[2] += 1; return Ok(None); }
+        if desc.depth_or_array > 1 { self.tex_in_place.skips[3] += 1; return Ok(None); }
+        if desc.mip_levels() > 1 { self.tex_in_place.skips[4] += 1; return Ok(None); }
         let uav = desc.flags & UNORDERED != 0;
-        let Some((fmt, bpp)) = fmt::dxgi(desc.format, false) else { return Ok(None) };
+        let Some((fmt, bpp)) = fmt::dxgi(desc.format, false) else { self.tex_in_place.skips[5] += 1; return Ok(None) };
         if fmt::is_depth(fmt) || fmt::is_bc(fmt) {
+            self.tex_in_place.skips[6] += 1;
             return Ok(None);
         }
-        let Some(info) = self.tex.as_mut().and_then(|p| p(&k)).map(|(i, _)| i) else { return Ok(None) };
-        let frame::texture::Source::TitleMemory { address, tiled_bytes } = info.source else { return Ok(None) };
+        let Some(info) = self.tex.as_mut().and_then(|p| p(&k)).map(|(i, _)| i) else { self.tex_in_place.skips[7] += 1; return Ok(None) };
+        let frame::texture::Source::TitleMemory { address, tiled_bytes } = info.source else { self.tex_in_place.skips[8] += 1; return Ok(None) };
         if info.tiling != frame::texture::Tiling::Linear || info.mips != 1 || info.layers != 1 {
+            self.tex_in_place.skips[9] += 1;
             return Ok(None);
         }
         let (w, h) = (desc.width as u32, desc.height.max(1));
         let pitch = (u64::from(w) * u64::from(bpp)).next_multiple_of(256);
         if tiled_bytes < pitch * u64::from(h) {
+            self.tex_in_place.skips[10] += 1;
             return Ok(None);
         }
-        let Some((mem, off, remaining, ty)) = self.tm.as_ref().and_then(|t| t.m.memory_of(address as usize)) else { return Ok(None) };
+        let Some((mem, off, remaining, ty)) = self.tm.as_ref().and_then(|t| t.m.memory_of(address as usize)) else { self.tex_in_place.skips[11] += 1; return Ok(None) };
         let feats = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.linear_tiling_features;
         if !feats.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) || (uav && !feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
+            self.tex_in_place.skips[12] += 1;
             return Ok(None);
         }
         // Unordered views store to it; ClearUnorderedAccessView clears it as a transfer. A host.bin
         // footprint copies into it too, so the destination usage is not conditional on `uav`.
         let usage = if uav { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::empty() };
+        let img_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | usage;
+        // The title's memory is exported (umem::EXPORT, an opaque fd), so the image declares that
+        // handle type (VUID-vkBindImageMemory-memory-02728) and the driver must support it for this
+        // image (VUID-VkExportMemoryAllocateInfo-handleTypes-09860). RADV supports it for every linear
+        // 2D colour format checked; where a driver does not, the usual (copying) image is made.
+        let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(umem::EXPORT);
+        let fmt_info = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(fmt)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(vk::ImageTiling::LINEAR)
+            .usage(img_usage)
+            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
+            .push_next(&mut ext_info);
+        let mut ext_props = vk::ExternalImageFormatProperties::default();
+        let mut props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
+        let ext_ok = unsafe { self.d.instance.get_physical_device_image_format_properties2(self.d.phys, &fmt_info, &mut props) }.is_ok()
+            && ext_props.external_memory_properties.compatible_handle_types.contains(umem::EXPORT);
+        if !ext_ok {
+            self.tex_in_place.skips[13] += 1;
+            self.note("linear texture not in place: the driver offers no image of the exported handle type", || format!("{w}x{h} fmt {fmt:?}"));
+            return Ok(None);
+        }
+        let mut ext_mem = vk::ExternalMemoryImageCreateInfo::default().handle_types(umem::EXPORT);
         let ci = vk::ImageCreateInfo::default()
             .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
             .image_type(vk::ImageType::TYPE_2D)
@@ -197,49 +244,54 @@ impl VulkanBackend {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::LINEAR)
-            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | usage)
-            .initial_layout(vk::ImageLayout::PREINITIALIZED);
+            .usage(img_usage)
+            // An image with external handle types starts UNDEFINED (VUID-VkImageCreateInfo-pNext-01443).
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut ext_mem);
         unsafe {
-            let Ok(image) = self.d.dev.create_image(&ci, None) else { return Ok(None) };
+            let Ok(image) = self.d.dev.create_image(&ci, None) else { self.tex_in_place.skips[15] += 1; return Ok(None) };
             let layout = self.d.dev.get_image_subresource_layout(image, vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, array_layer: 0 });
             let req = self.d.dev.get_image_memory_requirements(image);
             let fits = layout.offset == 0 && layout.row_pitch == pitch && req.memory_type_bits & (1 << ty) != 0 && off % req.alignment.max(1) == 0 && req.size <= remaining;
             if !fits {
+                self.tex_in_place.skips[14] += 1;
                 self.note("linear texture not in place (layout or memory does not fit)", || format!("{w}x{h} fmt {} pitch {pitch} driver {} off {off:#x} align {:#x} size {}/{remaining}", desc.format, layout.row_pitch, req.alignment, req.size));
                 self.d.dev.destroy_image(image, None);
                 return Ok(None);
             }
             if self.d.dev.bind_image_memory(image, mem, off).is_err() {
+                self.tex_in_place.skips[16] += 1;
                 self.d.dev.destroy_image(image, None);
                 return Ok(None);
             }
-            // PREINITIALIZED -> GENERAL keeps the contents (the title's).
-            self.record_setup(|d, cb| {
+            // The contents are the title's, written outside this image: acquired from the external
+            // queue family in GENERAL, the layout linear data is in (a transition from UNDEFINED would
+            // leave them undefined). No metadata on a linear image, so the driver does no work.
+            let family = self.d.family;
+            let barrier = self.record_setup(|d, cb| {
                 let b = vk::ImageMemoryBarrier::default()
                     .image(image)
-                    .old_layout(vk::ImageLayout::PREINITIALIZED)
+                    .old_layout(vk::ImageLayout::GENERAL)
                     .new_layout(vk::ImageLayout::GENERAL)
-                    .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                    .dst_queue_family_index(family)
                     .dst_access_mask(vk::AccessFlags::MEMORY_READ)
                     .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1));
-                d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::HOST, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
-            })?;
+                d.dev.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]);
+            });
+            if let Err(e) = barrier {
+                self.tex_in_place.skips[17] += 1;
+                return Err(e);
+            }
             self.count_tiling(&info);
             // The memory is umem's: never freed with the image (a null memory frees nothing).
             Ok(Some(Img { image, mem: vk::DeviceMemory::null(), desc: *desc, fmt, bpp, layers: 1, mips: 1, depth: false, base: 0 }))
         }
     }
 
-    /// `targets_at[address] = id`, with the ids' counts (`target_ids`) kept.
-    pub(crate) fn target_at(&mut self, address: u64, id: u64) {
-        *self.target_ids.entry(id).or_insert(0) += 1;
-        if let Some(old) = self.targets_at.insert(address, id) {
-            if let Some(n) = self.target_ids.get_mut(&old) {
-                *n -= 1;
-                if *n == 0 {
-                    self.target_ids.remove(&old);
-                }
-            }
-        }
+    /// The non-zero early-return counts, for the stats line next to `tiling: linear` (rule 32).
+    pub(crate) fn linear_skip_report(&self) -> String {
+        LINEAR_SKIP_REASONS.iter().zip(self.tex_in_place.skips).filter(|(_, n)| *n != 0)
+            .map(|(name, n)| format!("{name} {n}")).collect::<Vec<_>>().join(", ")
     }
 }

@@ -40,7 +40,7 @@ const PART: usize = 4096;
 pub(crate) enum Place {
     Vram,
     Gtt,
-    /// Past both lines (or spill off and past the VRAM line): refused.
+    /// Past both lines: refused.
     None,
 }
 
@@ -51,7 +51,7 @@ pub(crate) struct Life {
     /// The start of the view heap a placed view was last written into (`write_slot`): slot addresses of nulled slots.
     pub(crate) heap: u64,
     /// Images in GTT memory now, with their approximate bytes.
-    gtt: HashMap<vk::Image, u64>,
+    pub(crate) gtt: HashMap<vk::Image, u64>,
     /// Textures made in GTT, refused past both lines (counters).
     pub(crate) spilled: u64,
     pub(crate) refused_both: u64,
@@ -186,7 +186,7 @@ impl VulkanBackend {
         let bytes = img_bytes(&img);
         let key = self.tex_key_of(id);
         self.lazy.insert(id, (img.desc, key));
-        self.unnamed.remove(&id);
+        self.unnamed.remove(id);
         let views = self.take_views(img.image);
         self.retire_image(img, views, "image let go (source gone) while descriptors show it");
         self.texw.remove(id);

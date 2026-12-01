@@ -15,6 +15,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 mod blend;
 mod line;
+mod lookback;
 mod overlay;
 mod scale;
 mod shot;
@@ -89,6 +90,9 @@ impl Window {
         let p = self.presenter.as_mut().unwrap();
         if let Some(m) = self.mark.take() {
             p.mark_req = Some(m);
+            if let Some(l) = p.lookback.as_mut() {
+                l.dump(m.0, log);
+            }
         }
         let skipped = p.skipped;
         match p.show(d, run, what, log) {
@@ -128,6 +132,8 @@ impl From<String> for ShowError {
 struct Presenter {
     x: &'static xcb::Xcb,
     conn: *mut xcb::Conn,
+    /// The queue presents and blits are submitted on; waited on at teardown instead of the device.
+    queue: vk::Queue,
     /// The game window (Wine's whole window) and our child in it.
     parent: u64,
     child: u32,
@@ -197,6 +203,8 @@ struct Presenter {
     mark_req: Option<(u32, u64)>,
     ring: Vec<Arc<shot::ReadBuf>>,
     pending: Option<shot::Taken>,
+    /// `VKB_TLCAP`: the last shown frames, dumped by a mark (lookback.rs).
+    lookback: Option<lookback::Lookback>,
 }
 
 /// A request file (`<shot>.rdc`) asks for N frames in a row when it holds the number
@@ -233,6 +241,7 @@ impl Presenter {
             let mut p = Presenter {
                 x,
                 conn,
+                queue: d.queue,
                 parent,
                 child,
                 mapped: true,
@@ -273,6 +282,7 @@ impl Presenter {
                 mark_req: None,
                 ring: vec![],
                 pending: None,
+                lookback: lookback::Lookback::new(d, log),
             };
             // From here on Drop frees what was made.
             let xs = ash::khr::xcb_surface::Instance::new(&d.entry, &d.instance);
@@ -303,9 +313,14 @@ impl Presenter {
         self.settle();
         unsafe {
             // Only at a size change (or a stale swapchain): the old swapchain's images may still be
-            // presented, and without VK_EXT_swapchain_maintenance1 only an idle device says they
-            // are done.
-            let _ = d.dev.device_wait_idle();
+            // presented, and without VK_EXT_swapchain_maintenance1 only an idle queue says they
+            // are done. Wait on our own queue, not the device: umem's bind thread uses the sparse
+            // queue at the same time, and vkDeviceWaitIdle would race it (issue #38).
+            // Under the queue lock: the submission thread submits to this queue too (external sync).
+            {
+                let _q = crate::dev::queue_lock();
+                let _ = d.dev.queue_wait_idle(d.queue);
+            }
             self.free_held();
             // The device is idle: the last blit's copy is done.
             if let Some(t) = self.pending.take() {
@@ -704,6 +719,17 @@ impl Presenter {
             if src != vk::Image::null() && !props.optimal_tiling_features.contains(vk::FormatFeatureFlags::BLIT_SRC) {
                 return Err(Failed(format!("present source format {fmt:?} cannot be blitted")));
             }
+            // The submission thread still has the last present (`Queued::run`): its vkQueueSubmit
+            // takes `fence` and its vkQueuePresentKHR takes `swapchain`, and both parameters must be
+            // externally synchronized (Vulkan spec, "Threading Behavior"), so neither the fence check
+            // nor the acquire below may run beside it. Not waited for either, for the reason the
+            // fence check gives: this frame is not shown. While it is queued its fence cannot be
+            // signaled yet, so only the time between its submit and its present's return skips a
+            // frame that the fence check alone would have shown.
+            if lock_out(&self.out.0).queued > 0 {
+                self.skipped += 1;
+                return Ok(());
+            }
             // The previous blit (and the frame before it on this queue) is done long since, as a
             // rule; its semaphores and command buffer are free again after this.
             if self.in_flight {
@@ -760,6 +786,9 @@ impl Presenter {
             d.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
             let range = color_range();
             self.compose(d, cb, idx as usize, dst, &what)?;
+            if let Some(l) = self.lookback.as_mut() {
+                l.record(d, cb, src, w, h, fmt);
+            }
             // Screenshots (shot.rs): this frame's copies ride in its own submission; timed for the shot's line.
             let t_shot = std::time::Instant::now();
             let mut taken = self.take_shot(d, (src, w, h, fmt), log);
@@ -833,8 +862,13 @@ impl Drop for Presenter {
     fn drop(&mut self) {
         self.settle();
         unsafe {
-            // The swapchain's images may still be presented (see `recreate`).
-            let _ = self.dev.device_wait_idle();
+            // The swapchain's images may still be presented (see `recreate`). Our own queue, not
+            // the device: the bind thread owns the sparse queue (issue #38).
+            // Under the queue lock, as in `recreate`.
+            {
+                let _q = crate::dev::queue_lock();
+                let _ = self.dev.queue_wait_idle(self.queue);
+            }
             self.free_held();
             // The device is idle: a recorded copy is done; the ring goes with the presenter (a buffer the
             // writer threads still read is freed when they let go).
@@ -887,8 +921,9 @@ struct Out {
 
 /// One present for the submission thread: the blit's submission, then vkQueuePresent on the
 /// semaphore it signals, both under the queue lock, as `show` did on the renderer before. The
-/// renderer keeps acquire and recording: acquire never waits (timeout 0), and the command buffer,
-/// semaphores and fence are reused only once `fence` says the blit is done.
+/// renderer keeps acquire and recording: acquire never waits (timeout 0) and runs only once no
+/// `Queued` is left (`Out::queued`, as the swapchain needs external synchronization), and the
+/// command buffer, semaphores and fence are reused only once `fence` says the blit is done.
 struct Queued {
     /// The present id (VK_KHR_present_id), when present waits are on.
     id: Option<u64>,

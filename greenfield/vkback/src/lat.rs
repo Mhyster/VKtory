@@ -72,7 +72,7 @@ fn flush_locked(g: &mut Vec<u8>) {
         Some(Mutex::new(tx))
     });
     if let Some(tx) = tx {
-        let _ = umem::lockwait::lock(&tx).unwrap_or_else(|p| p.into_inner()).send(std::mem::take(g));
+        let _ = umem::lockwait::lock(tx).unwrap_or_else(|p| p.into_inner()).send(std::mem::take(g));
     } else {
         g.clear();
     }
@@ -160,6 +160,7 @@ pub fn prof_delta(before: &Snap, after: &Snap) -> Vec<(f64, &'static str, u64)> 
 /// counted at least `min` times in it: `ms(wall) cpu=ms sw=voluntary/involuntary flt=minor/major items=N |
 /// label=ms/n ...` (every label that moved; image-create: what placed image creation is made of, per Execute).
 /// Owner: image-create. Remove with the latency trace.
+#[allow(clippy::too_many_arguments)]
 pub fn split_line(kind: &str, key: &str, min: u64, items: usize, before: &Snap, after: &Snap, wall: std::time::Duration, use0: (u64, [i64; 4])) {
     let n_of = |m: &Snap| m.iter().filter(|e| e.k == key).map(|e| e.n).sum::<u64>();
     if n_of(after).saturating_sub(n_of(before)) < min {
@@ -222,7 +223,6 @@ pub fn thread_lines() -> Vec<String> {
         format!("  lock waits of all threads since the last line: {}", umem::lockwait::report(umem::lockwait::take_all().into_iter(), 10)),
         format!("  umem ops and system calls since the last line (all threads): {}", umem::lockwait::take_spans()),
     ];
-    v.extend(crate::selfread::line());
     v.push(stall_line());
     v
 }

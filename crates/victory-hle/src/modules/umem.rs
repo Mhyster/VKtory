@@ -146,7 +146,7 @@ fn load() -> Option<Client> {
         };
         let dispatch: u64 = *(var as *const u64);
         let mut res = [0u64; 2];
-        let st = NtQueryVirtualMemory(GetCurrentProcess() as *mut c_void, (&raw const us).cast(), 1002, res.as_mut_ptr().cast(), 16, std::ptr::null_mut());
+        let st = NtQueryVirtualMemory(GetCurrentProcess(), (&raw const us).cast(), 1002, res.as_mut_ptr().cast(), 16, std::ptr::null_mut());
         if st != 0 {
             tracing::warn!(status = format_args!("{st:#x}"), %so, "umem: the unix library did not load");
             return None;
@@ -279,7 +279,7 @@ pub(crate) fn totals() -> (u64, u64) {
 pub(crate) fn commit_range(attributes: u32, host: u32, readwrite: bool, at: usize, len: usize) -> bool {
     let Some(c) = client() else { return false };
     let len64 = len as u64;
-    if len < 64 << 10 || at % 4096 != 0 || len % 4096 != 0 {
+    if len < 64 << 10 || !at.is_multiple_of(4096) || !len.is_multiple_of(4096) {
         return false;
     }
     // CPU-only attributes are not ours (the call tells: ret 1), but test the sizes first.
