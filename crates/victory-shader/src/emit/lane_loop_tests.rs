@@ -150,7 +150,7 @@ fn emit_takes_the_loop_with_the_skip_and_reports_nothing_kept() {
 fn loops_without_a_stale_read_behind_them_or_without_lanes_outside_exec_stay_per_lane() {
     // exit to scalar code only
     let native = native(&pop_loop_words(false));
-    let (p, st) = parts(&native);
+    let (p, _) = parts(&native);
     let skip = (0..p.blocks.len())
         .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
         .expect("the skip");

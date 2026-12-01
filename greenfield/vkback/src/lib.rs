@@ -686,7 +686,6 @@ impl VulkanBackend {
         // Live (no capture): no host.bin, the index is empty.
         let host = if host_path.exists() { hostbin::index(&host_path).map_err(|e| format!("host.bin: {e}"))? } else { HostIndex { packed: false, textures: vec![] } };
         let n = cfg.heap_slots;
-        let _all = vk::ShaderStageFlags::ALL;
         let e = |x: vk::Result| format!("vulkan: {x}");
         unsafe {
             let layout = layout::make(&d, n)?;
