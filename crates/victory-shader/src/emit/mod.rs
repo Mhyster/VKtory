@@ -88,6 +88,8 @@ mod cube_lod_tests;
 mod diff_tests;
 #[cfg(test)]
 mod firstlane_tests;
+#[cfg(test)]
+mod lane_loop_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(test)]
@@ -639,7 +641,9 @@ pub fn emit(
         if !splits.is_empty() {
             let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
             let halves = native.wave64 && lower::host_max_wave() == 32;
-            match widen(c, native, p, &splits, why) {
+            // (with the loops its lanes outside EXEC run taken wave-wide too: [`lower::lane_loops`]; no form
+            // without them: it reads a stale lane behind those loops, and no store program needs it)
+            match widen(c, native, p, &splits, why, true) {
                 Ok((shader, wave)) if !(halves && wave == Some(64)) => {
                     if why {
                         eprintln!("SCALAR-SPLITS {} branches taken wave-wide", splits.len());
@@ -783,7 +787,7 @@ fn emit_forms(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, &[], why);
+                        let again = widen(c, native, base, &[], why, false);
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
@@ -845,7 +849,7 @@ fn emit_forms(
                 && what == lower::LANE_MASK
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, &[], std::env::var_os("VICTORY_WAVE_WHY").is_some());
+            let again = widen(c, native, p, &[], std::env::var_os("VICTORY_WAVE_WHY").is_some(), false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -886,6 +890,7 @@ fn widen(
     p: &ir::Program,
     seed: &[usize],
     why: bool,
+    loops: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -906,8 +911,14 @@ fn widen(
     let mut wide: std::collections::HashSet<usize> = seed.iter().copied().collect();
     loop {
         let st = structure::structure_wide(p, &wide)?;
-        let scalars: Vec<usize> =
+        let mut scalars: Vec<usize> =
             lower::scalar_splits(p, &st).unwrap_or_default().into_iter().filter(|b| !wide.contains(b)).collect();
+        // Once lanes outside EXEC run code ([`lower::lane_loops`]), the loops they spin in
+        if loops && (!wide.is_empty() || !scalars.is_empty()) {
+            scalars.extend(lower::lane_loops(p, &st).into_iter().filter(|b| !wide.contains(b)));
+            scalars.sort_unstable();
+            scalars.dedup();
+        }
         if !scalars.is_empty() {
             wide.extend(scalars);
             continue;

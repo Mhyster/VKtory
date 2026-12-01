@@ -94,7 +94,7 @@ pub fn vk_format(dxgi: u32) -> Option<VkMap> {
         62 => t!(13, "R8_UINT"),
         63 => t!(10, "R8_SNORM"),
         64 => t!(14, "R8_SINT"),
-        65 => t!(9, "R8_UNORM (A8, alpha in red)"),
+        65 => t!(1000470001, "A8_UNORM_KHR"),
         67 => t!(123, "E5B9G9R9_UFLOAT_PACK32"),
         70 => t!(typeless 133, "BC1_RGBA_UNORM_BLOCK"),
         71 => t!(133, "BC1_RGBA_UNORM_BLOCK"),

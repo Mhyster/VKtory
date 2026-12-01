@@ -56,6 +56,7 @@ running-the-game.md (how to run), then your topic.
 | [vkback-live-textures-pipelines.md](vkback-live-textures-pipelines.md) | Texture refresh by reported writes, setup batching, linear textures in place, texture budget, depth twins, pipelines within the frame budget |
 | [texback.md](texback.md) | Shader-written textures the title's CPU reads (the ocean maps, the sinking boat): which are linear on the console, write-back pass, linear UAVs in place |
 | [tex-diff.md](tex-diff.md) | Texture fills, vkback vs the D3D12 path texel by texel (vk-texdiff); 1-/2-byte formats with mips were never GPU-filled (fixed) |
+| [a8-unorm.md](a8-unorm.md) | UI text missing (controls menu lists and tabs, notoriety HUD): A8 masks made as R8 dropped the alpha export; A8_UNORM_KHR without swizzle, as vkd3d-proton (fixed) |
 | [bink.md](bink.md) | The Bink intro: planes written through other views of their pages; guards that cover and re-cover them (fixed) |
 | [present.md](present.md) | vkback presents into the title's own Wine window: winex11 property, child window, xcb, limits |
 | [d3d12-path-gaps.md](d3d12-path-gaps.md) | Where the D3D12 reference is a limitation or gap, not ground truth (views not on 4 bytes, dropped indirect mesh dispatches) |

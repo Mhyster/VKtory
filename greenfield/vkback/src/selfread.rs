@@ -294,12 +294,15 @@ mod tests {
     #[test]
     fn a_peek_that_ends_in_unmapped_memory_leaves_the_pipe_empty() {
         const PAGE: usize = 4096;
-        // SAFETY: an anonymous mapping of our own, its second half unmapped again.
+        // SAFETY: an anonymous mapping of our own, its second half made inaccessible. Not unmapped: the
+        // tests run on parallel threads, and another test's mmap could land in a freed range between
+        // here and the peeks (it did, ~1 run in 7). A PROT_NONE page faults the kernel's copy as an
+        // unmapped one does.
         let at = unsafe { libc::mmap(std::ptr::null_mut(), 16 * PAGE, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
         assert_ne!(at, libc::MAP_FAILED);
         unsafe {
             std::ptr::write_bytes(at.cast::<u8>(), 0x5a, 8 * PAGE);
-            assert_eq!(libc::munmap(at.cast::<u8>().add(8 * PAGE).cast(), 8 * PAGE), 0);
+            assert_eq!(libc::mprotect(at.cast::<u8>().add(8 * PAGE).cast(), 8 * PAGE, libc::PROT_NONE), 0);
         }
         let mut out = vec![0u8; 8 * PAGE];
         // 7 readable pages, then nothing: more than a pipe holds over the 40 tries if they stayed in it.
@@ -308,6 +311,6 @@ mod tests {
         }
         assert!(peek_small(at as u64, &mut out));
         assert!(out.iter().all(|b| *b == 0x5a));
-        unsafe { libc::munmap(at, 8 * PAGE) };
+        unsafe { libc::munmap(at, 16 * PAGE) };
     }
 }

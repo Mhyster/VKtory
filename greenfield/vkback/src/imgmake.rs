@@ -188,6 +188,27 @@ impl VulkanBackend {
         // Unordered views store to it; ClearUnorderedAccessView clears it as a transfer. A host.bin
         // footprint copies into it too, so the destination usage is not conditional on `uav`.
         let usage = if uav { vk::ImageUsageFlags::STORAGE } else { vk::ImageUsageFlags::empty() };
+        let img_usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | usage;
+        // The title's memory is a DMA-BUF, so the image needs that external handle type. RADV does
+        // not support every format/tiling/usage combination for it; where it is unsupported the
+        // usual (copying) image is made instead.
+        let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let fmt_info = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(fmt)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(vk::ImageTiling::LINEAR)
+            .usage(img_usage)
+            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
+            .push_next(&mut ext_info);
+        let mut ext_props = vk::ExternalImageFormatProperties::default();
+        let mut props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
+        let ext_ok = unsafe { self.d.instance.get_physical_device_image_format_properties2(self.d.phys, &fmt_info, &mut props) }.is_ok()
+            && ext_props.external_memory_properties.compatible_handle_types.contains(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        if !ext_ok {
+            self.note("linear texture in place: DMA-BUF image unsupported (usual path)", || format!("{w}x{h} fmt {fmt:?}"));
+            return Ok(None);
+        }
+        let mut ext_mem = vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
         let ci = vk::ImageCreateInfo::default()
             .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
             .image_type(vk::ImageType::TYPE_2D)
@@ -197,8 +218,9 @@ impl VulkanBackend {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::LINEAR)
-            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | usage)
-            .initial_layout(vk::ImageLayout::PREINITIALIZED);
+            .usage(img_usage)
+            .initial_layout(vk::ImageLayout::PREINITIALIZED)
+            .push_next(&mut ext_mem);
         unsafe {
             let Ok(image) = self.d.dev.create_image(&ci, None) else { return Ok(None) };
             let layout = self.d.dev.get_image_subresource_layout(image, vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, array_layer: 0 });

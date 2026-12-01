@@ -115,7 +115,6 @@ MESA_VK_TRACE                    external  pipeline cache off under a trace
 XDG_CACHE_HOME                   external
 
 # --- crates/victory-gpu
-VICTORY_AB                               gpu
 VICTORY_ASK_NORESET                      gpu
 VICTORY_BVH_BOUNDS                       gpu
 VICTORY_BVH_FENCES                       gpu

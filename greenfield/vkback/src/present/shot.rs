@@ -141,7 +141,7 @@ pub(super) fn texel(fmt: vk::Format) -> u64 {
     match fmt {
         vk::Format::R32G32B32A32_SFLOAT | vk::Format::R32G32B32A32_UINT => 16,
         vk::Format::R16G16B16A16_SFLOAT | vk::Format::R16G16B16A16_UNORM | vk::Format::R16G16B16A16_UINT => 8,
-        vk::Format::R8_UNORM | vk::Format::R8_UINT => 1,
+        vk::Format::R8_UNORM | vk::Format::A8_UNORM_KHR | vk::Format::R8_UINT => 1,
         vk::Format::R16_SFLOAT | vk::Format::R16_UNORM | vk::Format::R8G8_UNORM => 2,
         _ => 4,
     }

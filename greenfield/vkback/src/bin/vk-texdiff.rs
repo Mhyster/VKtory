@@ -288,23 +288,22 @@ mod d3d12 {
     }
 }
 
-/// What a sampled view reads: (channel source per output: 0 zero, 1 one, 2.. memory r,g,b,a), with
-/// vkback's A8-as-R8 folded in so both sides name memory channels.
+/// What a sampled view reads: (channel source per output: 0 zero, 1 one, 2.. memory r,g,b,a). A8 is
+/// A8_UNORM_KHR on both sides (its r, g, b read 0), folded in as on the vkd3d side.
 fn vk_view_components(view_fmt: u32, desc: &[u32; 10], srv: bool, depth_image: bool) -> ([u8; 4], bool) {
     let w = vkback::viewdesc::components(srv, desc, depth_image);
     let stencil = w & vkback::viewdesc::STENCIL_ASPECT != 0;
-    if w & !vkback::viewdesc::STENCIL_ASPECT == 0 {
-        return ([2, 3, 4, 5], stencil);
-    }
-    let m = vkback::viewdesc::mapping(w);
-    let mut c = [m.r, m.g, m.b, m.a].map(|s| match s.as_raw() {
-        0 => 2,
-        x => (x - 1) as u8,
-    });
-    // A8 (65): vkback's image is R8 (G, B read 0, A reads 1), vkd3d's A8_UNORM_KHR (R, G, B read 0):
-    // both named here by what they read, the one byte as 5.
+    let mut c = if w & !vkback::viewdesc::STENCIL_ASPECT == 0 {
+        [2, 3, 4, 5]
+    } else {
+        let m = vkback::viewdesc::mapping(w);
+        [m.r, m.g, m.b, m.a].map(|s| match s.as_raw() {
+            0 => 2,
+            x => (x - 1) as u8,
+        })
+    };
     if view_fmt == 65 {
-        c = c.map(|x| match x { 2 => 5, 3 | 4 => 0, 5 => 1, o => o });
+        c = c.map(|x| match x { 2..=4 => 0, o => o });
     }
     (c, stencil)
 }
@@ -490,8 +489,8 @@ fn main() {
             let vf_ = if w[0] == 0 { d.format } else { w[0] };
             let vk_view = if w[0] == 0 || img_depth { vk_img } else { vkback::fmt::dxgi(w[0], false).map(|f| f.0.as_raw()).or(vk_img) };
             let dx_view = if img_depth { dx_img } else { d3d12::vk_format(d3d12::pc_format(vf_), false) };
-            // sRGB-ness and numeric class are what a sampler sees; A8 is R8 vs A8_KHR by design.
-            if vk_view != dx_view && !(vf_ == 65 && vk_view == Some(ash::vk::Format::R8_UNORM.as_raw())) {
+            // sRGB-ness and numeric class are what a sampler sees.
+            if vk_view != dx_view {
                 add(&mut classes, format!("view format differs ({} view dxgi {vf_}: vk {:?} vs vkd3d {:?})", if *srv { "SRV" } else { "UAV" }, vk_view.map(ash::vk::Format::from_raw), dx_view.map(ash::vk::Format::from_raw)), name.clone());
             }
             let vc = vk_view_components(vf_, w, *srv, img_depth);

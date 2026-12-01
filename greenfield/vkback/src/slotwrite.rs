@@ -152,7 +152,7 @@ impl VulkanBackend {
                 self.slot_reset(index);
                 self.write_null_slot(index);
             }
-            return Exit::Final("the words resolve to no view; live caches only resolved words (live/slots.rs), so the next read resolves them again");
+            return Exit::Final("the words resolve to no view; live caches words that are no view (the tag) and tries table misses again (live/slots.rs)");
         };
         // The console's sampler description, as victory-gpu's sampler::console turns it into the
         // D3D12 form (filter, address x3, bias, anisotropy, comparison, border x4, min/max LOD).

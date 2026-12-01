@@ -30,6 +30,11 @@ pub const KIB: u64 = 1 << 10;
 pub const MIB: u64 = 1 << 20;
 pub const GIB: u64 = 1 << 30;
 
+/// `VK_KHR_compute_shader_derivatives`: the title's compute and mesh programs declare its SPIR-V
+/// capability/extension, so the device has to enable it. ash 0.38 names only the NV extension; its
+/// feature struct is the KHR one (same two booleans, same sType: KHR promoted it unchanged).
+pub const KHR_COMPUTE_SHADER_DERIVATIVES: &std::ffi::CStr = c"VK_KHR_compute_shader_derivatives";
+
 /// Where memory lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -81,6 +86,16 @@ impl From<vk::Result> for Error {
     fn from(r: vk::Result) -> Self { Error::Vulkan(r) }
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The create flags and usage of a title window's sparse buffer (`Memory::window`, checked at setup).
+fn window_kind() -> (vk::BufferCreateFlags, vk::BufferUsageFlags) {
+    use vk::BufferUsageFlags as U;
+    (vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY
+        | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY,
+     U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
+        | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER
+        | U::STORAGE_TEXEL_BUFFER | U::UNIFORM_TEXEL_BUFFER)
+}
 
 /// CPU protection of a mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -495,6 +510,19 @@ impl Memory {
             for need in [ash::khr::external_memory_fd::NAME, ash::ext::external_memory_dma_buf::NAME] {
                 if !has(need) { return Err(Error::Setup(format!("missing device extension {need:?}"))); }
             }
+            // The title windows are sparse buffers that bind exported chunks (`window`): the driver
+            // must offer DMA-BUF export for that kind of buffer. Deliberately unhandled otherwise
+            // (AGENTS.md rule 36): binding exported memory into a buffer without it is invalid.
+            {
+                let (flags, usage) = window_kind();
+                let info = vk::PhysicalDeviceExternalBufferInfo::default().flags(flags).usage(usage)
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+                let mut props = vk::ExternalBufferProperties::default();
+                instance.get_physical_device_external_buffer_properties(pdev, &info, &mut props);
+                if !props.external_memory_properties.compatible_handle_types.contains(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT) {
+                    return Err(Error::Setup("the driver offers no DMA-BUF export for sparse buffers (the title windows): deliberately unhandled".into()));
+                }
+            }
             let has_budget = has(ash::ext::memory_budget::NAME);
             let mut exts = vec![ash::khr::external_memory_fd::NAME.as_ptr(), ash::ext::external_memory_dma_buf::NAME.as_ptr()];
             if has_budget { exts.push(ash::ext::memory_budget::NAME.as_ptr()); }
@@ -544,6 +572,7 @@ impl Memory {
                 let mut depth_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
                 let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
                 let mut image64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
+                let mut deriv = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
                 let mut exts = exts.clone();
                 let mut g2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut g11).push_next(&mut g12).push_next(&mut g13);
                 if has(ash::ext::mesh_shader::NAME) { exts.push(ash::ext::mesh_shader::NAME.as_ptr()); g2 = g2.push_next(&mut mesh); }
@@ -584,6 +613,10 @@ impl Memory {
                 if has(ash::ext::custom_border_color::NAME) { exts.push(ash::ext::custom_border_color::NAME.as_ptr()); g2 = g2.push_next(&mut border); }
                 // 64-bit atomics on image storage: translated programs use them (VUID-RuntimeSpirv-None-06288).
                 if has(ash::ext::shader_image_atomic_int64::NAME) { exts.push(ash::ext::shader_image_atomic_int64::NAME.as_ptr()); g2 = g2.push_next(&mut image64); }
+                // Compute shader derivatives (OpDPdx/OpDPdy and the group variants in the title's compute
+                // and mesh programs): VUID-VkShaderModuleCreateInfo-pCode-08740/-08742 and
+                // RuntimeSpirv-meshAndTaskShaderDerivatives-10153 without the KHR feature.
+                if has(KHR_COMPUTE_SHADER_DERIVATIVES) { exts.push(KHR_COMPUTE_SHADER_DERIVATIVES.as_ptr()); g2 = g2.push_next(&mut deriv); }
                 // Every queried feature stays on, robustBufferAccess included: robustBufferAccess2 requires it
                 // (VUID-VkPhysicalDeviceRobustness2FeaturesEXT-robustBufferAccess2-04000), and vkd3d-proton
                 // enables both (device.c:2625 requires robustness2; it never turns robustBufferAccess off).
@@ -956,16 +989,15 @@ impl Memory {
         if let Some(w) = st.windows.get(&idx) { return Ok(*w); }
         let want = BIAS_REQUEST.wrapping_add(idx << WIN_SHIFT);
         let mut cap = vk::BufferOpaqueCaptureAddressCreateInfo::default().opaque_capture_address(want);
-        use vk::BufferUsageFlags as U;
-        let buffer = unsafe {
-            self.device.create_buffer(&vk::BufferCreateInfo::default().size(WIN_SIZE)
-                .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY
-                    | vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY)
-                .usage(U::TRANSFER_SRC | U::TRANSFER_DST | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER
-                    | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER
-                    | U::STORAGE_TEXEL_BUFFER | U::UNIFORM_TEXEL_BUFFER)
-                .push_next(&mut cap), None)?
-        };
+        let (flags, usage) = window_kind();
+        // The chunks bound into this window are exported as DMA-BUFs (`make_chunk`), so a sparse
+        // bind of that memory needs the window to declare the same handle type
+        // (VUID-VkSparseMemoryBind-memory-02730). That the driver offers it is checked at setup.
+        let mut ext = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let ci = vk::BufferCreateInfo::default().size(WIN_SIZE).flags(flags).usage(usage)
+            .push_next(&mut cap).push_next(&mut ext);
+        let buffer = unsafe { self.device.create_buffer(&ci, None)? };
         let da = unsafe { self.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
         // RADV adds a constant (its PRT bit) to sparse addresses; it must be the same for all windows.
         let bias = da.wrapping_sub(idx << WIN_SHIFT);

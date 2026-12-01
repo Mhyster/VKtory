@@ -155,9 +155,15 @@ to translate or compile new shaders are exempt and reported separately.
   ray binning 1.7, screen-probe trace 1.2, gathers 0.7-0.9 each. Translation cost is the main suspect: the BVH
   builder and VBuffer walkers run 3-7x the console's instruction count (waterfall loops on by-address loads), and
   large RT programs spill 120-160 registers. An earlier experiment removed most builder loops with no GPU-time
-  change, so measure each step on the card. An RGP capture of a full frame (overlap, occupancy) is still missing:
-  it failed with `failed to set new pstate. (-16)` while the process had a second Vulkan device (the D3D12 host path,
-  since removed); retry on stock RADV, and if the error stays, issue #9 has a RADV patch that lets the capture run.
+  change, so measure each step on the card. RGP works on stock RADV now that the process has one Vulkan device
+  (issue #35: RX 6800, Mesa 26.3.1, `MESA_VK_TRACE=rgp` + `MESA_VK_TRACE_TRIGGER`, per-instruction timing; how in
+  `docs/learnings/gpu-time.md`); a full-frame capture on the reference card is still to take.
+  Issue #35 (RDNA2 thread trace of the top walker, f22a76fc, hardware node test on): once the node test's ALU work is
+  gone the walker waits on memory (s_waitcnt 68 % of its time), ~37 % on two dependent loads of instance-node data
+  after the node test; direct addressing for those loads gained nothing (-0.07 ms). Seen on: 3a0b738 + patches.
+  Issue #43 (reference card, Series S mode against Series X): the walker dispatches take about the same time at a
+  quarter of the pixels, so their cost is per-wave latency, not the number of waves; resolution is no lever on this
+  path. Seen on: 1da3463 (a contributor build with open PRs, not main).
   #9 also reports many tiny latency-bound compute dispatches (400-660 us each) on a 9070.
 - **Start:** `crates/victory-shader/src/emit/lower.rs`, `greenfield/tools/xlcost/` (ranking tool),
   `greenfield/tools/gpuprof/`; `docs/learnings/gpu-time.md`, `docs/learnings/xlcost.md`, `docs/learnings/prison30.md`.
@@ -174,6 +180,13 @@ to translate or compile new shaders are exempt and reported separately.
   exactly (xmem runs it on a 9070 XT). Steps: (1) local experiment only: our translator against a Mesa with a
   minimal patch, ray-tracing passes timed against the software test on the card; (2) only if the win is large,
   write the extension cleanly (spec text, tests) and propose it upstream; players never need a patched Mesa.
+  Step 1 on RDNA2 (issue #35, RX 6800, minimal Mesa and dxil-spirv patches): the execute holding the RT walkers
+  14.8 -> 13.1-13.2 ms (-11 %, ~4-5 % of the GPU frame), no faults in 19 runs. Next: step 1 on the reference card
+  (RDNA4) before step 2 is decided; it also answers whether RDNA4 runs the console's node format exactly.
+  Seen on: 3a0b738 + patches. Same issue: two code-generation changes (ACO minimum waves for one walker,
+  `ACO_DEBUG=nosched-ilp`) each hung the GPU on that build (a UTCL2 read fault past the title window, then a ring
+  reset), which suggests a translated program reads a value the console leaves undefined, so its result depends on
+  register allocation; not located.
 - **Start:** `crates/victory-shader/src/emit/intersect.rs`, `crates/victory-shader/src/bvh.rs`, Mesa
   `src/compiler/spirv/vtn_amd.c`, `src/amd/compiler/` (bvh64_intersect_ray_amd); xmem `patches/mesa.patch`.
 
@@ -190,9 +203,12 @@ to translate or compile new shaders are exempt and reported separately.
   first CPU access. +16-21 % at 1080p/1440p (34.9 -> 42.2 fps), about 3 ms a frame per GB moved, nothing at 4K (no VRAM
   left). Free VRAM is the limit: in the open world ~1.4 GB fit (+5-9 %), with tens of thousands of pages a minute going
   back because DirectStorage rewrites them. The untouched pages are scattered (no 64 MB block without a CPU-touched
-  page), so the replica works per 64 KiB page. Open there: in ~4 % of returns the RAM page had changed before their
-  own write. The image arena keeps 1.7-2.2 GB free inside its blocks (largest free range 138-256 MB), and
-  texture copies duplicate ~1.8 GB of title bytes.
+  page), so the replica works per 64 KiB page. The ~4 % of returns whose RAM page had changed before their own write
+  were most likely a race in their write hooks (they did not lock the page during the copy), not verified; they have
+  since moved the idea into their residency as real moves (smaller gain than the copy). The image arena keeps
+  1.7-2.2 GB free inside its blocks (largest free range 138-256 MB), and texture copies duplicate ~1.8 GB of title
+  bytes. Giving that slack back: only whole emptied blocks free card memory (a half-empty block gives back nothing),
+  so it needs compaction out of the sparsest blocks (issue #17, from a D3D12 fork's measurements).
 - **Start:** `greenfield/umem/src/lib.rs`, `crates/victory-hle/src/modules/umem.rs` (`TITLE_VRAM_MAX`),
   `greenfield/vkback/src/arena.rs`, `greenfield/vkback/src/residency.rs`; `docs/learnings/memory-placement.md`,
   `docs/learnings/prison30.md`, `docs/learnings/vram-3.md`.
@@ -285,18 +301,18 @@ to translate or compile new shaders are exempt and reported separately.
 - **Known:** first baseline on 2026-11-30 (house, 52 world s; core checks, thread safety and shader checks, errors
   only): 28 distinct errors (most fixed since by PRs #18-#28; what is left is listed). RADV accepts all of them today, which is why nothing looked wrong. Until each is fixed
   it stays on this list, and the validation run accepts only the errors listed here. Remove a line with its fix.
-  - Thread safety: the live and submit threads use the same objects at the same time: a swapchain
-    (`vkQueuePresentKHR` vs `vkAcquireNextImageKHR`) and a fence (`vkGetFenceStatus`/`vkResetFences` vs
-    `vkQueueSubmit`). Which object a run hits depends on timing (`UNASSIGNED-Threading-MultipleThreads-Write`,
-    `-Read`).
-  - Features used but not enabled: compute shader derivatives (`VkShaderModuleCreateInfo-pCode-08740`, `-08742`),
-    mesh/task shader derivatives (`RuntimeSpirv-meshAndTaskShaderDerivatives-10153`).
   - Descriptor limits: every stage counts 12,910,592 resources against `maxPerStageResources` 8,388,606
     (`VkGraphicsPipelineCreateInfo-layout-01688`, `VkComputePipelineCreateInfo-layout-01687`,
     `VkRayTracingPipelineCreateInfoKHR-layout-03428`); owner "Descriptor heap as one array, not seven typed ones".
   - A 128 GiB buffer; the device maximum is 4 GiB (`VkBufferCreateInfo-size-06409`).
-  - Shared images: a DMA-BUF image bound to memory exported with another handle type
-    (`vkBindImageMemory-memory-02728`, `VkExportMemoryAllocateInfo-handleTypes-09860`).
+  - A colour attachment whose view format differs from the pipeline's (`B10G11R11_UFLOAT` view, `A2B10G10R10_UNORM`
+    pipeline: `vkCmdDraw-dynamicRenderingUnusedAttachments-08910`) and a 2560x1440 render area over a 1280x720 view
+    (`VkRenderingInfo-pNext-06079`, `-06080`), issue #37. Seen on: 73ee0ab (RX 6800 XT, not the house scene);
+    06079/06080 also on a reference-card house run (bb34500).
+  - Thread safety: `vkDeviceWaitIdle` on the live thread (teardown, swapchain recreate: `present.rs`, `lib.rs`) while
+    umem's bind thread is in `vkQueueBindSparse` (`UNASSIGNED-Threading-MultipleThreads-Write`, issue #38). Making the
+    bind thread wait can hang (queued work waits on the binds); waiting on the live thread's own fences instead of
+    the device is the likely way. Seen on: 19862d4.
 - **Start:** the validation run in `docs/tools.md` ("Vulkan validation run"); `greenfield/vkback/src/dev.rs`
   (device features), `greenfield/vkback/src/layout.rs`, `greenfield/vkback/src/present.rs`.
 
@@ -338,6 +354,10 @@ to translate or compile new shaders are exempt and reported separately.
   console). RADV on the reference system offers both. Check what each needs from victory-shader's descriptor
   addressing and the raw twins before choosing; the change touches every translated shader (TRANSLATOR_VERSION bump,
   whole-store diff).
+- **Renderer cost** (issue #44, reference card, standing in the world): slot reads at Execute ~12 ms of the
+  renderer's ~37 ms a present; the ~170k slots the title rewrites a frame also cost ~13 ms on the title's submitting
+  thread (victory-gpu `sync_heaps`) before vkback sees them. One array takes out both halves. Seen on: 1da3463
+  (a contributor build with open PRs, not main).
 - **Seen on:** a535d5c (validation run of PR #34).
 - **Start:** `greenfield/vkback/src/layout.rs`, `desc_counts` (`lib.rs`), `descjob.rs`; vkd3d-proton's
   mutable-descriptor setup (`device.c`, `resource.c`).
@@ -586,6 +606,13 @@ Route today: console RDNA ISA -> victory-shader -> DXIL -> dxil-spirv -> SPIR-V 
   a test-only `Written::Value`, root-signature tests that fail on every run because the host D3D12 serializer is
   gone, write watching requested on every title reservation although nothing reads it (removal decided).
 - **Start:** `crates/victory-gpu/src/`, `crates/victory-hle/src/modules/xmem.rs` (`MEM_WRITE_WATCH`).
+
+### The root workspace's rustc lints everywhere
+- **Goal:** greenfield and greenfield/wine deny `unsafe_op_in_unsafe_fn` and `unused_must_use` as the root workspace
+  does, and xtask's lint-table check covers the rustc table too.
+- **Known:** with the lint on, ~95 unsafe operations inside `unsafe fn` bodies need their own `unsafe {}` block and
+  SAFETY note, most in umem-unix, umem-pe and vkback-unix (issue #41). Mechanical. Seen on: 2dd59da.
+- **Start:** `Cargo.toml` (`[workspace.lints.rust]`), `greenfield/Cargo.toml`, `greenfield/wine/Cargo.toml`.
 
 ### One unix library
 - **Goal:** fold the older `umem-unix` / `umem-pe` pair into `vkback-unix`; one loader, one table of call codes.

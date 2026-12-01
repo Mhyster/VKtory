@@ -50,7 +50,7 @@ impl<T: Copy + Default + PartialEq> Paged<T> {
     }
 
     /// Whether `words` are what the slot at `addr` holds in the cache. (Words of all zeros are
-    /// never cached: a view's first word is its tag.)
+    /// the default: an empty slot is no view, nulled at its first read, so a hit is right.)
     #[inline]
     pub fn holds(&mut self, addr: u64, words: T) -> bool {
         if !addr.is_multiple_of(STEP) {
