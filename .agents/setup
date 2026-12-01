@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Orb setup (https://ampcode.com/docs/orbs): installs what README "Building" asks for, so a fresh orb
+# can build and run the native unit tests and cross-build victory.exe without installing anything.
+# Runs on a fresh orb and again on a restored snapshot: every step skips work that is already done.
+# Not installed: Proton, the title and the BCPack tables (user-supplied), and a GPU (orbs have none).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+CARGO_XWIN_VERSION=0.24.2
+export PATH="$HOME/.cargo/bin:$PATH"
+
+step() { # step <label> <command...>: runs and times one step, for ~/.cache/amp/logs/setup.log
+    local label=$1 start=$SECONDS; shift
+    echo "setup: $label"
+    "$@"
+    echo "setup: $label done in $((SECONDS - start))s"
+}
+
+apt_packages() {
+    # glslc: vkback's shaders. clang/lld/llvm: cargo-xwin's C compiler, linker and lib tool.
+    # cmake/ninja: tools/build-dxil-probe.sh.
+    local want=(glslc clang lld llvm cmake ninja-build pkg-config) missing=() p
+    for p in "${want[@]}"; do
+        dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "ok installed" || missing+=("$p")
+    done
+    [ ${#missing[@]} -eq 0 ] && return
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
+}
+
+rust_toolchain() {
+    if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+            sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+    fi
+    # The pinned version, targets and components from rust-toolchain.toml.
+    rustup toolchain install
+}
+
+cargo_xwin() {
+    if [ "$(cargo-xwin --version 2>/dev/null)" = "cargo-xwin $CARGO_XWIN_VERSION" ]; then
+        return
+    fi
+    curl -sSfL "https://github.com/rust-cross/cargo-xwin/releases/download/v$CARGO_XWIN_VERSION/cargo-xwin-v$CARGO_XWIN_VERSION.x86_64-unknown-linux-musl.tar.gz" |
+        tar -xz -C "$HOME/.cargo/bin" cargo-xwin
+}
+
+windows_sysroot() {
+    # cargo-xwin's default clang-cl backend unpacks the MSVC CRT and Windows SDK on first use, which
+    # took over 20 minutes in an orb. The clang backend downloads a prebuilt sysroot (~45 s, 4.8 GB);
+    # ~/.bash_profile selects it below. A no-op when the sysroot is already cached.
+    cargo-xwin xwin cache windows-msvc-sysroot
+}
+
+fetch_crates() {
+    # Every Cargo workspace in the repository has its own lockfile.
+    local dir
+    for dir in . greenfield greenfield/wine greenfield/vkback/translate greenfield/tools/isa-disasm tests/fixtures/hle-probe; do
+        (cd "$dir" && cargo fetch --locked --quiet)
+    done
+}
+
+step "system packages" apt_packages
+step "rust toolchain" rust_toolchain
+step "cargo-xwin" cargo_xwin
+step "windows sysroot" windows_sysroot
+step "crates" fetch_crates
+
+# rustup's installer did not touch the shell profiles (--no-modify-path): put cargo on PATH and
+# select cargo-xwin's clang backend for login shells (Amp, supervised services), once.
+marker="# vktory: cargo on PATH, cargo-xwin clang backend"
+if ! grep -Fqx "$marker" "$HOME/.bash_profile" 2>/dev/null; then
+    printf '\n%s\n. "$HOME/.cargo/env"\nexport XWIN_CROSS_COMPILER=clang\n' "$marker" >> "$HOME/.bash_profile"
+fi
+
+# The asset-policy pre-commit hook (README "Contributing" step 5).
+git config core.hooksPath .githooks

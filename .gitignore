@@ -75,3 +75,6 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# Amp orb portal files (written by `amp orb services ensure`)
+/.amp/portals/*

@@ -25,6 +25,8 @@ const ALLOWED_NAMES: &[&str] = &[
     ".editorconfig",
     ".victory-root",
     "pre-commit",
+    // .agents/setup: the Amp orb setup script.
+    "setup",
     "LICENSE",
     "LICENSE-MIT",
     "LICENSE-APACHE",
