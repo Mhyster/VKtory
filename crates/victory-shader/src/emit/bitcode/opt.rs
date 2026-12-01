@@ -233,8 +233,11 @@ impl Module {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
-            for _ in 0..4 {
+            for _ in 0..6 {
                 let mut changed = self.merge(passes);
+                if passes & REUSE != 0 {
+                    changed |= self.hoist_sibling_handles();
+                }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -953,6 +956,101 @@ impl Module {
             }
         }
         true
+    }
+
+    /// [`REUSE`]: when both arms of a `CondBr(_, t, f)` (each dominated exclusively by `b`)
+    /// construct the exact same pure descriptor handle (`createHandleFromHeap` / `annotateHandle`)
+    /// from operands dominating `b`, hoist one copy into `b` so the next `merge` deduplicates both
+    /// arms and avoids duplicate `NonUniform` waterfall loops on RADV.
+    fn hoist_sibling_handles(&mut self) -> bool {
+        if self.blocks.len() < 3 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let mut tin = vec![0u32; n];
+        let mut tout = vec![0u32; n];
+        let mut timer = 0u32;
+        let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+        while let Some((b, exit)) = stack.pop() {
+            if exit {
+                tout[b] = timer;
+            } else {
+                timer += 1;
+                tin[b] = timer;
+                stack.push((b, true));
+                for &c in tree.children[b].iter().rev() {
+                    stack.push((c, false));
+                }
+            }
+        }
+        let dominates = |a: usize, b: usize| tin[a] != 0 && tin[a] <= tin[b] && tout[b] <= tout[a];
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[i as usize] = b;
+            }
+        }
+        let is_handle = |m: &Self, i: u32| -> bool {
+            matches!(
+                m.insts[i as usize].op,
+                Op::Call(f, _)
+                    if matches!(
+                        m.funcs[f as usize].name.as_str(),
+                        "dx.op.createHandleFromHeap" | "dx.op.annotateHandle"
+                    )
+            )
+        };
+        let mut changed = false;
+        for &b in &tree.order {
+            let Some(Term::CondBr(_, t, f)) = self.blocks[b].term else {
+                continue;
+            };
+            if t == f || tree.preds[t].len() != 1 || tree.preds[f].len() != 1 {
+                continue;
+            }
+            let mut t_handles: HashMap<Key, u32> = HashMap::new();
+            for &i in &self.blocks[t].body {
+                if !is_handle(self, i) {
+                    continue;
+                }
+                let mut ok = true;
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(op) = v {
+                        let db = def_block[op as usize];
+                        if db == usize::MAX || !dominates(db, b) {
+                            ok = false;
+                        }
+                    }
+                });
+                if ok && let Some(k) = self.key(i) {
+                    t_handles.entry(k).or_insert(i);
+                }
+            }
+            if t_handles.is_empty() {
+                continue;
+            }
+            let mut hoisted: Vec<u32> = Vec::new();
+            for &j in &self.blocks[f].body {
+                if !is_handle(self, j) {
+                    continue;
+                }
+                if let Some(k) = self.key(j)
+                    && let Some(ti) = t_handles.remove(&k)
+                {
+                    hoisted.push(ti);
+                }
+            }
+            if !hoisted.is_empty() {
+                self.blocks[t].body.retain(|i| !hoisted.contains(i));
+                for &i in &hoisted {
+                    self.blocks[b].body.push(i);
+                    def_block[i as usize] = b;
+                }
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
@@ -2333,5 +2431,36 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn sibling_handles_hoist_to_branch_block() {
+        let Diamond {
+            k: Kit { mut m, b, writes, .. },
+            x,
+            then,
+            other,
+            ..
+        } = diamond();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let mk = m.function("dx.op.createHandleFromHeap", fty, Some(Attr::ReadNone), false);
+        let ann = m.function("dx.op.annotateHandle", fty, Some(Attr::ReadNone), false);
+        let props = m.i32(7);
+        let h_t = m.call(then, mk, vec![x, props]);
+        let a_t = m.call(then, ann, vec![h_t, props]);
+        m.call(then, writes, vec![a_t, props]);
+        let h_f = m.call(other, mk, vec![x, props]);
+        let a_f = m.call(other, ann, vec![h_f, props]);
+        m.call(other, writes, vec![a_f, props]);
+        let before_b = body(&m, b);
+        m.optimise(REUSE);
+        // Both createHandleFromHeap and annotateHandle hoist into `b` and deduplicate in `other`.
+        assert_eq!(body(&m, b), before_b + 2);
+        assert_eq!(body(&m, then), 1);
+        assert_eq!(body(&m, other), 1);
+        assert_eq!(stores(&m, then), stores(&m, other));
+        m.write();
     }
 }

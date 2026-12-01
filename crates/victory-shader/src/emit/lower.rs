@@ -3698,10 +3698,17 @@ impl<'a> Lower<'a> {
             return Err("a global address not in VGPRs");
         };
         if inst.name().starts_with("global_load_") {
-            // Loads right after this one from the same address registers: one lookup.
+            // Loads after this one from the same address registers: one lookup.
             let run = self.flat_load_run(b, i);
             if run.len() > 1 {
                 return self.memory_load_run(b, &run);
+            }
+        }
+        if inst.name().starts_with("global_store_") {
+            // Stores after this one to the same address registers: one lookup and one guard.
+            let run = self.flat_store_run(b, i);
+            if run.len() > 1 {
+                return self.memory_store_run(b, &run);
             }
         }
         let word = |l: &mut Self, k: u8| -> Result<V, Why> {
@@ -5792,6 +5799,15 @@ impl<'a> Lower<'a> {
                 for (k, x) in vals.into_iter().enumerate() {
                     stores.push((off + 4 * k as u32, x));
                 }
+            }
+            if stores.len() == 1 {
+                let (off, x) = stores[0];
+                let (p, inside) = dword(self, off);
+                let g = both(self, guard, inside);
+                let here = self.begin_guarded(Some(g));
+                self.s.m.store(self.cur, p, x);
+                self.end_guarded(here, &[]);
+                return Ok(());
             }
             let at = self.begin_guarded(guard);
             for (off, x) in stores {

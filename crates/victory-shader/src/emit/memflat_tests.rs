@@ -130,11 +130,12 @@ fn encodings_are_what_they_say() {
 #[test]
 fn a_run_shares_its_first_loads_view() {
     let on = lowered(&node());
-    // One view for the run, and one for each later load's lanes off the first's slice.
+    // One view for the run: offsets 16, 20, 24..32 all lie within the 64 KiB
+    // flatview overhang of the minimum offset, so no off-slice fix-up views are needed.
     assert_eq!(on.memory_shared, 2);
-    assert_eq!(on.memory_lookups, 3);
-    // Every view through the read-only binding: the program does not store by address.
-    assert_eq!(on.memory_read_handles, 3);
+    assert_eq!(on.memory_lookups, 1);
+    // Read-only binding: the program does not store by address.
+    assert_eq!(on.memory_read_handles, 1);
 }
 
 #[test]
@@ -143,11 +144,26 @@ fn a_load_that_writes_the_address_ends_the_run() {
     let body = [load(1, 3, 1, 16), load(1, 1, 1, 20), load(2, 5, 1, 24)].concat();
     let on = lowered(&body);
     assert_eq!(on.memory_shared, 1);
-    // Another instruction between two loads ends the run too.
+    // Pure ALU between two loads from the same address pair still shares one view.
     let mut body = load(1, 3, 1, 16).to_vec();
     body.push(0x7E08_0280); // v_mov_b32 v4, 0
     body.extend(load(2, 5, 1, 24));
+    assert_eq!(lowered(&body).memory_shared, 1);
+    // A store between two loads must still end the run.
+    let mut body = load(1, 3, 1, 16).to_vec();
+    body.extend(store(1, 3));
+    body.extend(load(2, 5, 1, 24));
     assert_eq!(lowered(&body).memory_shared, 0);
+}
+
+#[test]
+fn consecutive_stores_share_one_view() {
+    let mut body = vec![0x7E06_0281, 0x7E08_0282]; // v_mov_b32 v3, 1; v_mov_b32 v4, 2
+    body.extend([0xDC70_8000, 0x7D << 16 | 3 << 8 | 1]); // global_store_dword v[1:2], v3, off
+    body.extend([0xDC70_8010, 0x7D << 16 | 4 << 8 | 1]); // global_store_dword v[1:2], v4, off offset:16
+    let on = lowered(&body);
+    assert_eq!(on.memory_shared, 1);
+    assert_eq!(on.memory_lookups, 1);
 }
 
 #[test]
@@ -171,5 +187,5 @@ fn a_wide_scalar_load_shares_one_view() {
         0x7E0C_0211, // v_mov_b32 v6, s17
     ];
     let on = lowered(&body);
-    assert_eq!((on.memory_lookups, on.memory_shared), (2, 1));
+    assert_eq!((on.memory_lookups, on.memory_shared), (1, 1));
 }
