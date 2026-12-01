@@ -1051,8 +1051,6 @@ impl VulkanBackend {
         out
     }
 
-    /// `binding`: 2 UTB, 3 STB, 4/5 SSBO, 6 UBO. `addr` 0 gives the null descriptor.
-
     fn sampler_blob(&self, s: vk::Sampler) -> Blob {
         let mut out = Blob::new(self.sampler_size);
         let g = vk::DescriptorGetInfoEXT::default().ty(vk::DescriptorType::SAMPLER).data(vk::DescriptorDataEXT { p_sampler: &s });
