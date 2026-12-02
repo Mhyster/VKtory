@@ -406,6 +406,9 @@ struct Lower<'a> {
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
     uniform: HashSet<Value>,
+    /// Values that may differ across active lanes of a host wave ([`non_uniform_values`]);
+    /// any scalar value absent from this set is provably host-wave-uniform.
+    non_uniform: HashSet<Value>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
@@ -908,6 +911,120 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
         }
     }
     same
+}
+
+/// Values that may differ across active lanes of a host wave: conservative taint analysis over
+/// the structured IR. Any value absent from the returned set is provably host-wave-uniform, so
+/// descriptor heap handles derived solely from such values do not need `NonUniformResourceIndex`.
+fn non_uniform_values(
+    p: &Program,
+    st: &Structured,
+    waterfall: &crate::resource::Waterfall,
+) -> HashSet<Value> {
+    let n = p.blocks.len();
+    let mut divergent_phi = vec![false; n];
+    match lane_regions(st) {
+        None => {
+            for (b, block) in p.blocks.iter().enumerate() {
+                if block.preds.len() > 1 {
+                    divergent_phi[b] = true;
+                }
+            }
+        }
+        Some(regions) => {
+            for (d, region) in regions {
+                for (b, block) in p.blocks.iter().enumerate() {
+                    if block.preds.len() > 1
+                        && block.preds.iter().any(|&pred| pred == d || region[pred])
+                    {
+                        divergent_phi[b] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut tainted: HashSet<Value> = HashSet::new();
+    tainted.extend(st.masks.keys().copied());
+    tainted.extend(st.highs.keys().copied());
+    tainted.extend(waterfall.reads.iter().copied());
+    for &(r, v) in &p.inputs {
+        if matches!(r, Reg::V(_)) {
+            tainted.insert(v);
+        }
+    }
+    for (b, block) in p.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            if matches!(phi.reg, Reg::V(_))
+                || (divergent_phi[b] && phi.args.windows(2).any(|w| w[0] != w[1]))
+            {
+                tainted.insert(phi.value);
+            }
+        }
+        for (i, inst) in block.insts.iter().enumerate() {
+            let wf_load = waterfall.loads.contains(&(b, i));
+            for &(r, v) in &inst.writes {
+                if wf_load || matches!(r, Reg::V(_)) {
+                    tainted.insert(v);
+                }
+            }
+        }
+    }
+
+    let mut all_phis_tainted = false;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        if !all_phis_tainted {
+            let tainted_branch = st.exits.iter().any(|e| match *e {
+                LaneExit::Branch { when, .. } => st.bools.support(when).iter().any(|a| match *a {
+                    Atom::Uniform(v) => tainted.contains(&v),
+                    _ => false,
+                }),
+                _ => false,
+            });
+            if tainted_branch {
+                all_phis_tainted = true;
+                for block in &p.blocks {
+                    if block.preds.len() > 1 {
+                        for phi in &block.phis {
+                            if phi.args.windows(2).any(|w| w[0] != w[1]) && tainted.insert(phi.value) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for block in &p.blocks {
+            for phi in &block.phis {
+                if !tainted.contains(&phi.value) && phi.args.iter().any(|a| tainted.contains(a)) {
+                    tainted.insert(phi.value);
+                    changed = true;
+                }
+            }
+            for inst in &block.insts {
+                // `v_readfirstlane_b32` outside a de-waterfalled descriptor loop lowers to a
+                // wave-uniform first-lane broadcast (`WaveReadLaneFirst` / `exchange_halves`).
+                if inst.name() == "v_readfirstlane_b32"
+                    && inst.writes.first().is_some_and(|w| !waterfall.reads.contains(&w.1))
+                {
+                    continue;
+                }
+                let reads_tainted = inst.reads.iter().any(|&(r, v)| {
+                    !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) && tainted.contains(&v)
+                });
+                if reads_tainted {
+                    for &(_, v) in &inst.writes {
+                        if tainted.insert(v) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tainted
 }
 
 /// What a register value holds, for [`wave_local`].
@@ -2074,6 +2191,7 @@ impl<'a> Lower<'a> {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
                 _ => HashSet::new(),
             },
+            non_uniform: non_uniform_values(p, x.st, &x.res.waterfall),
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
                     super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
@@ -2231,7 +2349,8 @@ impl<'a> Lower<'a> {
             if let Some(bias) = self.root_bias(a.param) {
                 off = self.s.m.bin(c, Bin::Add, off, bias);
             }
-            match self.root_memory(&src, off, guard, false, None) {
+            let uniform = a.dynamic.is_none_or(|v| self.is_uniform_value(v));
+            match self.root_memory(&src, off, guard, false, None, uniform) {
                 Some((h, byte)) => {
                     off = byte;
                     Some(h)
@@ -3537,10 +3656,32 @@ impl<'a> Lower<'a> {
     /// [`Self::page_there`] false, and is counted for the host (`shader.rs`
     /// `FLAT_PAST`) where `guard` holds (the lanes that run, and not an
     /// address a caller sent past the window on purpose). `store` picks the
-    /// writable binding; no page is closed to stores (flatimpl dropped the t254
-    /// directory, its u253 notes and the bounded-stores guard, user decision
-    /// 2026-11-29). Goes on in another block.
-    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+    /// Whether IR value `v` is provably uniform across every active lane of a host wave.
+    fn is_uniform_value(&self, v: Value) -> bool {
+        !self.non_uniform.contains(&v)
+    }
+
+    /// Whether scalar/constant operand `op` of `inst` is provably uniform across active lanes.
+    fn is_uniform_scalar_operand(&self, inst: &Inst, op: &Operand) -> bool {
+        match *op {
+            Operand::Scalar { code: NULL, .. } | Operand::Literal(_) => true,
+            Operand::Const(c) if c < 251 => true,
+            Operand::Const(253) => inst.read(Reg::Scc).is_none_or(|v| self.is_uniform_value(v)),
+            Operand::Scalar { code, .. } => inst.read(Reg::S(code)).is_none_or(|v| self.is_uniform_value(v)),
+            _ => false,
+        }
+    }
+
+    /// Title memory by 40-bit console address `(lo, hi)` (`resource::MEMORY`):
+    /// returns the handle of the slice's raw buffer view and the byte offset
+    /// inside it. `uniform`: `(lo, hi)` is provably identical across active
+    /// lanes of the host wave, so the descriptor handle omits `NonUniform`.
+    /// Every access uses the read-only binding when the program never stores
+    /// by address (`memory_read_only`), else the writable binding; no page is
+    /// closed to stores (flatimpl dropped the t254 directory, its u253 notes
+    /// and the bounded-stores guard, user decision 2026-11-29). Goes on in
+    /// another block.
+    pub(super) fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool, uniform: bool) -> (V, V) {
         use super::shader::{FLAT_PAST, FLAT_SLICE_BITS, FLAT_VIEWS, TITLE_ADDRESS_BITS, USER_MEMORY_BASE};
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -3569,7 +3710,7 @@ impl<'a> Lower<'a> {
         let uav = if read_only { 0 } else { 0x1000 | coherent };
         self.memory_lookups += 1;
         self.memory_read_handles += u32::from(read_only);
-        let h = self.s.heap_handle(c, slot, false, true, (11 | uav, 0));
+        let h = self.s.heap_handle(c, slot, false, !uniform, (11 | uav, 0));
         let within = k(self, (1 << FLAT_SLICE_BITS) - 1);
         let byte = self.s.m.bin(c, Bin::And, lo, within);
         // Past the window: counted, with the address, in a branch (rule 5/32; the count is the host's
@@ -3631,6 +3772,7 @@ impl<'a> Lower<'a> {
         guard: Option<V>,
         store: bool,
         inside: Option<V>,
+        uniform: bool,
     ) -> Option<(V, V)> {
         let (lo, hi) = self.root_address(src)?;
         let c = self.cur;
@@ -3670,7 +3812,7 @@ impl<'a> Lower<'a> {
                 None => near,
             });
         }
-        let (h, byte) = self.memory(sum, hi, guard, store);
+        let (h, byte) = self.memory(sum, hi, guard, store, uniform && inside.is_none());
         self.root_copy = Some(h);
         Some((h, byte))
     }
@@ -3727,7 +3869,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
+            let (h, byte) = self.memory(lo, hi, guard, false, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -3749,7 +3891,7 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true);
+            let (h, byte) = self.memory(lo, hi, guard, true, false);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
             args.resize(3 + 4, iu);
@@ -3776,7 +3918,7 @@ impl<'a> Lower<'a> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
-        let (h, byte) = self.memory(lo, hi, guard, true);
+        let (h, byte) = self.memory(lo, hi, guard, true, false);
         let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
         // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
@@ -3895,6 +4037,9 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::S(base + k)).ok_or("an address not in SGPRs")?;
             l.i32_of(v)
         };
+        let addr_uniform = inst.read(Reg::S(base)).is_some_and(|v| self.is_uniform_value(v))
+            && inst.read(Reg::S(base + 1)).is_some_and(|v| self.is_uniform_value(v))
+            && self.is_uniform_scalar_operand(inst, &soffset);
         let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -3912,7 +4057,7 @@ impl<'a> Lower<'a> {
             .step_by(4)
             .map(|first| (offset + 4 * i32::from(first), (count - first).min(4)))
             .collect();
-        let words: Vec<Vec<V>> = self.memory_loads(lo, hi, &parts, None);
+        let words: Vec<Vec<V>> = self.memory_loads(lo, hi, &parts, None, addr_uniform);
         for (k, x) in words.into_iter().flatten().enumerate() {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
@@ -6932,8 +7077,13 @@ impl<'a> Lower<'a> {
                 && extra.is_none()
                 && matches!(soffset, Operand::Scalar { code: NULL, .. })
                 && super::builder_bounds();
+            let dyn_uniform = match src {
+                Source::Built { address, .. } => address.dynamic.is_none_or(|v| self.is_uniform_value(v)),
+                _ => true,
+            };
+            let uniform = dyn_uniform && self.is_uniform_scalar_operand(inst, soffset);
             let mut root = false;
-            let h = match self.root_memory(src, addr, None, false, None) {
+            let h = match self.root_memory(src, addr, None, false, None, uniform) {
                 Some((h, byte)) => {
                     addr = byte;
                     root = true;
@@ -12659,7 +12809,7 @@ impl<'a> Lower<'a> {
                 _ => None,
             };
             let written = store || atomic.is_some();
-            if let Some((_, byte)) = self.root_memory(src, off, guard, written, inside) {
+            if let Some((_, byte)) = self.root_memory(src, off, guard, written, inside, false) {
                 off = byte;
             }
         }
@@ -14533,5 +14683,40 @@ mod tests {
                 "unexpected error for dst_sel={dst_sel}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn uniform_smem_memory_load_omits_nonuniform_while_flat_keeps_it() {
+        // Wave-uniform SGPR address pair `s[0:1]` loaded via `s_load_dwordx2` from title memory
+        // (resource::MEMORY): must emit a uniform handle (`nonuniform_handles == 0`).
+        let smem_words = [
+            0xF404_0100,
+            0xFA00_0000, // s_load_dwordx2 s[4:5], s[0:1], 0
+            0x7E02_0204, // v_mov_b32 v1, s4
+            0xD834_0000,
+            0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let layout = vec![RootParam {
+            sgprs: 2,
+            ..root(RootType::Constants, 0, 0)
+        }];
+        let smem_l = lower_wave(&smem_words, layout.clone(), vec![], false).unwrap();
+        assert_eq!(smem_l.memory_lookups, 1);
+        assert_eq!(smem_l.nonuniform_handles, 0);
+
+        // Per-lane VGPR address pair `v[0:1]` loaded via `global_load_dword` from title memory:
+        // must keep `NonUniformResourceIndex` (`nonuniform_handles == 1`).
+        let flat_words = [
+            0x7E02_0201, // v_mov_b32 v1, s1
+            0xDC30_8000,
+            0x027D_0000, // global_load_dword v2, v[0:1], off
+            0xD834_0000,
+            0x0000_0200, // ds_write_b32 v0, v2
+            S_ENDPGM,
+        ];
+        let flat_l = lower_wave(&flat_words, layout, vec![], false).unwrap();
+        assert_eq!(flat_l.memory_lookups, 1);
+        assert_eq!(flat_l.nonuniform_handles, 1);
     }
 }

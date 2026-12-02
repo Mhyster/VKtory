@@ -119,7 +119,7 @@ impl<'a> Lower<'a> {
         for &j in &run[1..] {
             self.flat_done.insert((b, j));
         }
-        let words = self.memory_loads(lo, hi, &parts, guard);
+        let words = self.memory_loads(lo, hi, &parts, guard, false);
         for (&j, words) in run.iter().zip(words) {
             let inst = &insts[j];
             let (.., dst) = plain_load(inst).ok_or("a global load")?;
@@ -136,7 +136,7 @@ impl<'a> Lower<'a> {
     /// lies in another slice than the first part's load it again through their own view (as
     /// [`Self::memory`] per part does). `guard`: the lanes that run, for the past-the-window count.
     /// Goes on in another block.
-    pub(super) fn memory_loads(&mut self, lo: V, hi: V, parts: &[(i32, u8)], guard: Option<V>) -> Vec<Vec<V>> {
+    pub(super) fn memory_loads(&mut self, lo: V, hi: V, parts: &[(i32, u8)], guard: Option<V>, uniform: bool) -> Vec<Vec<V>> {
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         let load = |l: &mut Self, h: V, byte: V, n: u8| -> Vec<V> {
@@ -152,7 +152,7 @@ impl<'a> Lower<'a> {
         };
         let off0 = parts[0].0;
         let (lo0, hi0) = self.address_plus(lo, hi, off0);
-        let (h, byte) = self.memory(lo0, hi0, guard, false);
+        let (h, byte) = self.memory(lo0, hi0, guard, false, uniform);
         self.memory_shared += parts.len() as u32 - 1;
         let mut words = Vec::with_capacity(parts.len());
         for &(off, n) in parts {
@@ -180,7 +180,7 @@ impl<'a> Lower<'a> {
             let off_page = self.s.m.cmp(c, pred::IUGE, at, slice);
             let fix = self.begin_guarded(Some(off_page));
             let (lo_k, hi_k) = self.address_plus(lo, hi, off);
-            let (h_k, byte_k) = self.memory(lo_k, hi_k, guard, false);
+            let (h_k, byte_k) = self.memory(lo_k, hi_k, guard, false, uniform);
             let own = load(self, h_k, byte_k, n);
             let pairs: Vec<(V, V)> = own.into_iter().zip(words[k].iter().copied()).collect();
             words[k] = self.end_guarded(fix, &pairs);
