@@ -484,7 +484,7 @@ impl VulkanBackend {
                     }
                 }
             }
-            let key = ViewKey { image: img.image, ty, fmt: vfmt, mip, mips, layer, layers, min_lod, comps: viewdesc::components(srv, desc, img.depth) };
+            let key = ViewKey { image: img.image, ty, fmt: vfmt, mip, mips, layer, layers, min_lod, comps: viewdesc::components(srv, desc, img.depth, img.desc.format) };
             if !self.slot_dbg.is_empty()
                 && let Some(d) = self.slot_dbg.get_mut(&index)
             {

@@ -185,9 +185,13 @@ pub fn srv_min_lod(d: &[u32; 10]) -> f32 {
 /// with `mips` levels and `layers` layers; `None` for a dimension not handled.
 pub fn range(srv: bool, d: &[u32; 10], mips: u32, layers: u32) -> Option<(vk::ImageViewType, u32, u32, u32, u32)> {
     let dim = d[1];
-    // MipLevels -1 (and 0, which the console takes the same way) means "the rest".
+    // MipLevels / ArraySize / NumCubes of -1 (and 0 on the console) mean "the rest".
     let rest = |m: u32, n: u32| if n == 0 || n == u32::MAX { mips.saturating_sub(m) } else { n.min(mips.saturating_sub(m)) };
-    let span = |first: u32, n: u32| n.min(layers.saturating_sub(first));
+    let span = |first: u32, n: u32| if n == 0 || n == u32::MAX { layers.saturating_sub(first) } else { n.min(layers.saturating_sub(first)) };
+    let cube_span = |first: u32, cubes: u32| {
+        let rem = (layers.saturating_sub(first) / 6) * 6;
+        if cubes == 0 || cubes == u32::MAX { rem } else { cubes.saturating_mul(6).min(rem) }
+    };
     Some(if srv {
         // D3D12_TEX*_SRV: MostDetailedMip, MipLevels, then FirstArraySlice/First2DArrayFace and
         // ArraySize/NumCubes for arrays.
@@ -203,7 +207,7 @@ pub fn range(srv: bool, d: &[u32; 10], mips: u32, layers: u32) -> Option<(vk::Im
             7 => (vk::ImageViewType::TYPE_2D_ARRAY, 0, 1, m, span(m, n)),
             8 => (vk::ImageViewType::TYPE_3D, m, rest(m, n), 0, 1),
             9 => (vk::ImageViewType::CUBE, m, rest(m, n), 0, 6),
-            10 => (vk::ImageViewType::CUBE_ARRAY, m, rest(m, n), a, b.saturating_mul(6)),
+            10 => (vk::ImageViewType::CUBE_ARRAY, m, rest(m, n), a, cube_span(a, b)),
             _ => return None,
         }
     } else {
@@ -355,23 +359,31 @@ pub const STENCIL_ASPECT: u32 = 1 << 31;
 
 /// The components of a texture view, packed one `VkComponentSwizzle` per byte (r lowest), with
 /// [`STENCIL_ASPECT`] set for a view of the stencil plane; 0 = identity on the default aspect.
-/// As vkd3d-proton: `vkd3d_set_view_swizzle_for_format` (resource.c:5590) for the view's DXGI format
-/// `view_fmt` (stencil views (0,R,0,0), B8G8R8X8 with alpha 1; A8_UNORM none: vkd3d-proton swizzles
-/// (0,0,0,R) only where A8 is emulated as R8, and vkback makes it A8_UNORM_KHR, `fmt::dxgi`), then,
-/// for an SRV (`srv`), `vk_component_mapping_compose` with its `Shader4ComponentMapping`
-/// (`vk_component_mapping_from_d3d12`, resource.c:5646-5730, applied at 5799). UAVs take no swizzle
-/// (vkd3d's `allowed_swizzle` is false for them; Vulkan forbids swizzled storage views).
-pub fn components(srv: bool, d: &[u32; 10], depth_image: bool) -> u32 {
+/// As vkd3d-proton: `init_default_texture_view_desc` (inherits `resource_fmt` when the view's
+/// format is 0), `vkd3d_set_view_swizzle_for_format` (stencil views (0,R,0,0), B8G8R8X8 with
+/// alpha 1; A8_UNORM none because vkback makes it A8_UNORM_KHR, `fmt::dxgi`),
+/// `vk_image_aspect_flags_from_d3d12` (2D / 2D-array SRV `PlaneSlice == 1` on a depth image selects
+/// the stencil aspect), and `vk_component_mapping_compose` with `Shader4ComponentMapping`.
+/// UAVs take no swizzle (Vulkan forbids swizzled storage views).
+pub fn components(srv: bool, d: &[u32; 10], depth_image: bool, resource_fmt: u32) -> u32 {
     use vk::ComponentSwizzle as S;
     if !srv {
         return 0;
     }
-    let view_fmt = d[0];
+    let view_fmt = if d[0] != 0 { d[0] } else { resource_fmt };
     // DXGI X32_TYPELESS_G8X24_UINT (22), X24_TYPELESS_G8_UINT (47) and the console's
     // X16_TYPELESS_G8_UINT (120): the stencil plane, read as the green component.
-    let stencil = depth_image && matches!(view_fmt, 22 | 47 | 120);
+    let stencil_fmt = depth_image && matches!(view_fmt, 22 | 47 | 120);
+    // Single-channel stencil SRVs (e.g. R8_UINT with PlaneSlice 1) select STENCIL_ASPECT while
+    // keeping identity swizzle so stencil reads in R.
+    let plane = match d[1] {
+        4 => d[SRV_UNION + word(offset_of!(Tex2dSrv, plane))],
+        5 => d[SRV_UNION + word(offset_of!(Tex2dArraySrv, plane))],
+        _ => 0,
+    };
+    let stencil_aspect = stencil_fmt || (depth_image && plane == 1);
     let mut c = [S::R, S::G, S::B, S::A];
-    if stencil {
+    if stencil_fmt {
         c = [S::ZERO, S::R, S::ZERO, S::ZERO];
     } else if matches!(view_fmt, 88 | 93) {
         c[3] = S::ONE;
@@ -388,10 +400,10 @@ pub fn components(srv: bool, d: &[u32; 10], depth_image: bool) -> u32 {
             };
         }
     }
-    if !stencil && c == [S::R, S::G, S::B, S::A] {
+    if !stencil_aspect && c == [S::R, S::G, S::B, S::A] {
         return 0;
     }
-    c.iter().enumerate().fold(if stencil { STENCIL_ASPECT } else { 0 }, |w, (i, s)| w | (s.as_raw() as u32) << (8 * i))
+    c.iter().enumerate().fold(if stencil_aspect { STENCIL_ASPECT } else { 0 }, |w, (i, s)| w | (s.as_raw() as u32) << (8 * i))
 }
 
 /// The `VkComponentMapping` of a packed component word ([`components`]), aspect bit left out.
@@ -469,19 +481,29 @@ mod tests {
         let m = |w: u32| { let c = mapping(w); [c.r, c.g, c.b, c.a] };
         let srv = |fmt: u32, map: u32| [fmt, 4, map, 0, 0, 1, 0, 0, 0, 0];
         // The default mapping on a plain format: identity.
-        assert_eq!(components(true, &srv(28, 5768), false), 0);
+        assert_eq!(components(true, &srv(28, 5768), false, 28), 0);
         // A8: identity (the image is A8_UNORM_KHR, which reads (0, 0, 0, a) as D3D12's A8).
-        assert_eq!(components(true, &srv(65, 5768), false), 0);
+        assert_eq!(components(true, &srv(65, 5768), false, 65), 0);
         // A stencil view of a depth image: the stencil aspect, read as green.
-        let w = components(true, &srv(22, 5768), true);
+        let w = components(true, &srv(22, 5768), true, 19);
         assert_ne!(w & STENCIL_ASPECT, 0);
         assert_eq!(m(w), [S::ZERO, S::R, S::ZERO, S::ZERO]);
-        // X8: alpha 1. A mapping (r from memory 2, then 1, 0, force 1): composed after the format's.
-        assert_eq!(mapping(components(true, &srv(88, 5768), false)).a, S::ONE);
+        // Single-channel R8_UINT (62) with PlaneSlice 1 on a depth image: stencil aspect, identity swizzle (reads in R).
+        let srv_p1 = [62, 4, 5768, 0, 0, 1, 1, 0, 0, 0];
+        let wp = components(true, &srv_p1, true, 45);
+        assert_ne!(wp & STENCIL_ASPECT, 0);
+        assert_eq!(m(wp), [S::R, S::G, S::B, S::A]);
+        // 2D-array SRV with PlaneSlice 1 (word 8) also selects stencil aspect.
+        let srv_arr_p1 = [62, 5, 5768, 0, 0, 1, 0, 2, 1, 0];
+        assert_ne!(components(true, &srv_arr_p1, true, 45) & STENCIL_ASPECT, 0);
+        // X8: alpha 1, including when the view format is 0 (inherited from the resource).
+        assert_eq!(mapping(components(true, &srv(88, 5768), false, 88)).a, S::ONE);
+        assert_eq!(mapping(components(true, &srv(0, 5768), false, 88)).a, S::ONE);
+        assert_eq!(mapping(components(true, &srv(0, 5768), false, 93)).a, S::ONE);
         let bgr1 = 2 | 1 << 3 | 5 << 9;
-        assert_eq!(m(components(true, &srv(28, bgr1), false)), [S::B, S::G, S::R, S::ONE]);
+        assert_eq!(m(components(true, &srv(28, bgr1), false, 28)), [S::B, S::G, S::R, S::ONE]);
         // UAVs: none.
-        assert_eq!(components(false, &srv(65, 5768), false), 0);
+        assert_eq!(components(false, &srv(65, 5768), false, 65), 0);
     }
 
     #[test]
@@ -503,6 +525,13 @@ mod tests {
         let d = [28, 3, 2, 0, 2, 0, 0, 0, 0, 0];
         assert_eq!(range(false, &d, 4, 2), Some((vk::ImageViewType::TYPE_1D_ARRAY, 2, 1, 0, 2)));
         assert_eq!(range(true, &[28, 6, 5768, 0, 0, 0, 0, 0, 0, 0], 1, 1), Some((vk::ImageViewType::TYPE_2D, 0, 1, 0, 1)));
+        // ArraySize 0 or u32::MAX means the remaining layers from FirstArraySlice.
+        assert_eq!(range(true, &[28, 5, 5768, 0, 0, 1, 2, 0, 0, 0], 4, 8), Some((vk::ImageViewType::TYPE_2D_ARRAY, 0, 1, 2, 6)));
+        assert_eq!(range(true, &[28, 5, 5768, 0, 0, 1, 2, u32::MAX, 0, 0], 4, 8), Some((vk::ImageViewType::TYPE_2D_ARRAY, 0, 1, 2, 6)));
+        // Cube array (dim 10): NumCubes clamped to remaining whole cubes, 0 / u32::MAX means remaining whole cubes.
+        assert_eq!(range(true, &[28, 10, 5768, 0, 0, 1, 0, 5, 0, 0], 4, 18), Some((vk::ImageViewType::CUBE_ARRAY, 0, 1, 0, 18)));
+        assert_eq!(range(true, &[28, 10, 5768, 0, 0, 1, 6, 0, 0, 0], 4, 18), Some((vk::ImageViewType::CUBE_ARRAY, 0, 1, 6, 12)));
+        assert_eq!(range(true, &[28, 10, 5768, 0, 0, 1, 6, u32::MAX, 0, 0], 4, 18), Some((vk::ImageViewType::CUBE_ARRAY, 0, 1, 6, 12)));
     }
 
     #[test]
