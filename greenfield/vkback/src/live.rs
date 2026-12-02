@@ -771,7 +771,7 @@ impl Live {
             None if crate::maporder::is_deferred(seq) => {
                 let t0 = crate::tick::Tick::now();
                 crate::lat::ev("rmhand", seq, 0);
-                self.be.queue_call(Box::new(move || crate::maporder::release(seq)));
+                self.be.release_remap(seq);
                 self.be.pf("live: remap in queue order: handed to the submission thread", t0);
                 if let Some(Held::Remap { released, .. }) = self.held.get_mut(&queue).and_then(|h| h.front_mut()) {
                     *released = Some(std::time::Instant::now());

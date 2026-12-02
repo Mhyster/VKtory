@@ -3965,7 +3965,7 @@ impl Backend for VulkanBackend {
             let t0 = crate::tick::Tick::now();
             let mut real = cbs.clone();
             tape::resolve(&mut real, tapes.as_slice());
-            let r = self.d.submit(&real, Some((self.timeline, self.serial)), vk::Fence::null());
+            let r = self.submit_now(&real);
             self.pf("rec: vkQueueSubmit", t0);
             r
         };

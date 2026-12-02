@@ -21,6 +21,86 @@ pub(crate) enum Job {
 pub(crate) struct Submitter {
     pub(crate) tx: std::sync::mpsc::Sender<Job>,
     pub(crate) state: std::sync::Arc<(std::sync::Mutex<SubState>, std::sync::Condvar)>,
+    pub(crate) gate: std::sync::Arc<RemapGate>,
+}
+
+/// Releases deferred page-mapping remaps (`maporder::release`) as soon as `dev::submit_on` has
+/// handed every prior submission (`after_serial`) to the GPU queue, without queuing a `Job::Call`
+/// behind presents or forcing extra `vkQueueSubmit` flushes.
+pub(crate) struct RemapGate {
+    submitted: std::sync::atomic::AtomicU64,
+    pending: std::sync::Mutex<RemapPending>,
+}
+
+#[derive(Default)]
+struct RemapPending {
+    list: Vec<(u64, u64)>,
+    closed: bool,
+}
+
+impl RemapGate {
+    pub(crate) fn new(submitted: u64) -> Self {
+        Self {
+            submitted: std::sync::atomic::AtomicU64::new(submitted),
+            pending: std::sync::Mutex::new(RemapPending::default()),
+        }
+    }
+
+    /// Calls `release(seq)` immediately if `after_serial` was already submitted (or the gate is
+    /// closed); otherwise defers it until [`Self::advance`] reaches `after_serial`.
+    pub(crate) fn release_or_defer(&self, after_serial: u64, seq: u64, release: impl FnOnce(u64)) {
+        use std::sync::atomic::Ordering;
+        if self.submitted.load(Ordering::Acquire) >= after_serial {
+            release(seq);
+            return;
+        }
+        let mut g = umem::lockwait::lock(&self.pending).unwrap_or_else(|p| p.into_inner());
+        if g.closed || self.submitted.load(Ordering::Acquire) >= after_serial {
+            drop(g);
+            release(seq);
+            return;
+        }
+        g.list.push((after_serial, seq));
+    }
+
+    /// Records that `serial` has been submitted (`dev::submit_on` returned and published
+    /// `reader_submitted`) and releases every deferred remap with `after_serial <= serial`.
+    pub(crate) fn advance(&self, serial: u64, mut release: impl FnMut(u64)) {
+        use std::sync::atomic::Ordering;
+        let now = self.submitted.fetch_max(serial, Ordering::AcqRel).max(serial);
+        let ready: Vec<u64> = {
+            let mut g = umem::lockwait::lock(&self.pending).unwrap_or_else(|p| p.into_inner());
+            if g.list.is_empty() {
+                return;
+            }
+            let mut due = Vec::new();
+            g.list.retain(|&(after, seq)| {
+                if after <= now {
+                    due.push(seq);
+                    false
+                } else {
+                    true
+                }
+            });
+            due
+        };
+        for seq in ready {
+            release(seq);
+        }
+    }
+
+    /// Marks the submission thread ended and releases any remaining deferred remaps so shutdown
+    /// cannot hang.
+    pub(crate) fn close(&self, mut release: impl FnMut(u64)) {
+        let rest: Vec<u64> = {
+            let mut g = umem::lockwait::lock(&self.pending).unwrap_or_else(|p| p.into_inner());
+            g.closed = true;
+            g.list.drain(..).map(|(_, seq)| seq).collect()
+        };
+        for seq in rest {
+            release(seq);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -130,7 +210,7 @@ impl VulkanBackend {
         self.bump_serial();
         // (Never taped here: `take_setup` tapes only with the submission thread.)
         let t0 = crate::tick::Tick::now();
-        let r = self.d.submit(&cbs, Some((self.timeline, self.serial)), vk::Fence::null());
+        let r = self.submit_now(&cbs);
         self.pf("rec: vkQueueSubmit (setup)", t0);
         if let Err(e) = r {
             self.note("setup submit failed (device lost?)", || e.to_string());
@@ -142,6 +222,29 @@ impl VulkanBackend {
         self.vk.ledger.submitted(&cbs, self.serial);
         self.inflight.push((self.serial, cbs));
         self.inflight_temps.push((self.serial, temps));
+    }
+
+    /// Submits `cbs` directly on the renderer thread signalling `(self.timeline, self.serial)`
+    /// and advances any submission thread [`RemapGate`] so deferred remaps never stall.
+    pub(crate) fn submit_now(&self, cbs: &[vk::CommandBuffer]) -> ash::prelude::VkResult<()> {
+        let r = self.d.submit(cbs, Some((self.timeline, self.serial)), vk::Fence::null());
+        if let Some(sub) = &self.submitter {
+            sub.gate.advance(self.serial, crate::maporder::release);
+        }
+        r
+    }
+
+    /// Releases deferred remap `seq` (`maporder::release`) once every submission recorded so far
+    /// has been handed to the GPU queue (`dev::submit_on` returned and published `reader_submitted`):
+    /// immediately on the renderer if already submitted, else right after `dev::submit_on` on the
+    /// submission thread (never queued behind presents via `queue_call`).
+    pub fn release_remap(&self, seq: u64) {
+        self.flush_held();
+        if let Some(sub) = &self.submitter {
+            sub.gate.release_or_defer(self.serial, seq, crate::maporder::release);
+        } else {
+            crate::maporder::release(seq);
+        }
     }
 
     /// Notes what the command-buffer ledger refused or found out of order (`cbpool.rs`, rule 5).
@@ -225,7 +328,8 @@ impl VulkanBackend {
         }
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         let state: std::sync::Arc<(std::sync::Mutex<SubState>, std::sync::Condvar)> = Default::default();
-        let (dev, queue, timeline, st, mem) = (self.d.dev.clone(), self.d.queue, self.timeline, state.clone(), self.d.keep.clone());
+        let gate = std::sync::Arc::new(RemapGate::new(self.serial));
+        let (dev, queue, timeline, st, mem, gate_t) = (self.d.dev.clone(), self.d.queue, self.timeline, state.clone(), self.d.keep.clone(), gate.clone());
         let spawned = std::thread::Builder::new().name("vkback-submit".into()).spawn(move || {
             while let Ok(first) = rx.recv() {
                 let mut jobs = vec![first];
@@ -253,6 +357,7 @@ impl VulkanBackend {
                     }
                     let t0 = std::time::Instant::now();
                     let r = dev::submit_on(&dev, queue, mem.as_deref(), cbs, Some((timeline, serial)), vk::Fence::null());
+                    gate_t.advance(serial, crate::maporder::release);
                     add(0, t0);
                     lat::ev("submit", serial, cbs.len() as u64);
                     umem::bindlog_line(format_args!("submitted {serial}"));
@@ -296,9 +401,10 @@ impl VulkanBackend {
                 }
                 st.1.notify_all();
             }
+            gate_t.close(crate::maporder::release);
         });
         match spawned {
-            Ok(_) => self.submitter = Some(Submitter { tx, state }),
+            Ok(_) => self.submitter = Some(Submitter { tx, state, gate }),
             // Deliberate fallback: submissions stay on the renderer (one per Execute), slower
             // but correct.
             Err(e) => self.note("no submission thread (submits stay on the renderer)", || e.to_string()),
@@ -360,5 +466,69 @@ impl VulkanBackend {
                 self.held_failed.set(true);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RemapGate;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn remap_gate_releases_immediately_when_already_submitted() {
+        let gate = RemapGate::new(5);
+        let mut got = Vec::new();
+        gate.release_or_defer(0, 10, |s| got.push(s));
+        gate.release_or_defer(5, 11, |s| got.push(s));
+        assert_eq!(got, vec![10, 11]);
+    }
+
+    #[test]
+    fn remap_gate_defers_until_serial_advances_and_preserves_order() {
+        let gate = RemapGate::new(5);
+        let got = Mutex::new(Vec::new());
+        let push = |s| got.lock().unwrap().push(s);
+
+        gate.release_or_defer(7, 100, push);
+        gate.release_or_defer(6, 101, push);
+        gate.release_or_defer(9, 102, push);
+        assert!(got.lock().unwrap().is_empty());
+
+        gate.advance(6, push);
+        assert_eq!(*got.lock().unwrap(), vec![101]);
+
+        gate.advance(7, push);
+        assert_eq!(*got.lock().unwrap(), vec![101, 100]);
+
+        // Closing drains remaining pending remaps and releases any future calls immediately.
+        gate.close(push);
+        assert_eq!(*got.lock().unwrap(), vec![101, 100, 102]);
+        gate.release_or_defer(99, 103, push);
+        assert_eq!(*got.lock().unwrap(), vec![101, 100, 102, 103]);
+    }
+
+    #[test]
+    fn remap_gate_concurrent_release_and_advance_drops_nothing() {
+        const N: u64 = 2000;
+        let gate = Arc::new(RemapGate::new(0));
+        let seen = Arc::new(Mutex::new(Vec::<u64>::with_capacity(N as usize)));
+
+        let g2 = gate.clone();
+        let s2 = seen.clone();
+        let adv = std::thread::spawn(move || {
+            for serial in 1..=N {
+                g2.advance(serial, |seq| s2.lock().unwrap().push(seq));
+            }
+        });
+
+        for seq in 1..=N {
+            let s = seen.clone();
+            gate.release_or_defer(seq, seq, move |x| s.lock().unwrap().push(x));
+        }
+        adv.join().unwrap();
+
+        let mut got = seen.lock().unwrap().clone();
+        got.sort_unstable();
+        assert_eq!(got, (1..=N).collect::<Vec<_>>());
     }
 }
