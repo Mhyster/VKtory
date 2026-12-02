@@ -123,6 +123,7 @@ impl VulkanBackend {
     /// Precise with direct descriptors: a new epoch without a new command buffer (the barrier
     /// against everything recorded since the last one, in line).
     pub(crate) fn inline_epoch(&mut self, cb: vk::CommandBuffer) {
+        self.flush_pending_clears(cb);
         self.close_clamps();
         self.sync_stats.epochs += 1;
         if !self.since.0.is_empty() {
@@ -148,6 +149,7 @@ impl VulkanBackend {
     }
 
     pub(crate) fn close_epoch(&mut self, body: vk::CommandBuffer) {
+        self.flush_pending_clears(body);
         self.close_clamps();
         self.sync_stats.epochs += 1;
         self.end_pass(body);

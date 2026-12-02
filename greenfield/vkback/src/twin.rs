@@ -170,6 +170,7 @@ impl VulkanBackend {
         }
         let Some(cb) = self.cb else { return };
         let Some(depth) = self.images.get(&id).map(|i| i.image) else { return };
+        self.flush_pending_clears_for(cb, id);
         self.end_pass(cb);
         self.barrier_all(cb);
         let t = self.twins.get_mut(&key).unwrap();

@@ -606,6 +606,7 @@ pub struct VulkanBackend {
     /// Precise: images drawn to or cleared since the last barrier (D3D12 orders those without barriers).
     att_written: HashSet<u64>,
     clear_att: Option<u64>,
+    pending_clears: clear::PendingClears,
     /// Precise: descriptor slots read by ops of the current epoch / by the op being set up.
     epoch_reads: fx::FxSet<u64>,
     cur_reads: fx::FxSet<u64>,
@@ -914,6 +915,7 @@ impl VulkanBackend {
                 after_barrier: false,
                 att_written: HashSet::new(),
                 clear_att: None,
+                pending_clears: clear::PendingClears::default(),
                 epoch_reads: Default::default(),
                 cur_reads: Default::default(),
                 conflict: false,
@@ -1342,6 +1344,7 @@ impl VulkanBackend {
         if self.pass_open.is_some() && (!keeps || !self.same_pass()) {
             self.end_pass(cb);
         }
+        if !matches!(class, "op: draw" | "op: clear" | INDIRECT_CLASS) { self.flush_pending_clears(cb); }
         self.mark(cb, "sync: barriers + descriptor copies");
         let cb = if self.precise { self.pre_op_precise(cb, class) } else { self.pre_op_inner(cb); cb };
         // Copies of unaligned views the op reads, after the descriptor writes and barriers above.
@@ -2684,6 +2687,7 @@ impl VulkanBackend {
         let keep = self.precise && !self.qstats;
         let merged = keep && self.same_pass() && !(self.rec.topology == 17 && !rect_gs);
         let mut colors = [vk::RenderingAttachmentInfo::default(); 8];
+        let mut color_targets = [None; 8];
         let (mut ncolors, mut depth_att, mut has_stencil, mut att_layers) = (0usize, None, false, u32::MAX);
         // With no target the render area must not clip: D3D11.3 spec 3.5.6.4, "the viewport/scissor identify the
         // pixel dimensions"; the device's largest framebuffer, as vkd3d-proton (command.c:15282). A target sets it below.
@@ -2709,6 +2713,7 @@ impl VulkanBackend {
                         ext = vk::Extent2D { width: ext.width.min(e.width), height: ext.height.min(e.height) };
                         att_layers = att_layers.min(l);
                         colors[ncolors] = vk::RenderingAttachmentInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);
+                        color_targets[ncolors] = Some(t);
                         ncolors += 1;
                     }
                     Err(e) => { self.fail("color target unavailable", || e); return; }
@@ -2789,18 +2794,10 @@ impl VulkanBackend {
             }
         }
         let topo = if rects.is_some() { vk::PrimitiveTopology::TRIANGLE_STRIP } else { topo };
+        if !merged && !(keep && self.same_pass()) {
+            self.begin_render_pass(cb, ext, att_layers, keep, has_stencil, &color_targets[..ncolors], &mut colors[..ncolors], depth_att);
+        }
         unsafe {
-            if !merged && !(keep && self.same_pass()) {
-                let mut ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: ext }).layer_count(if att_layers == u32::MAX { 1 } else { att_layers }).color_attachments(&colors[..ncolors]);
-                if let Some(d) = depth_att.as_ref() {
-                    ri = ri.depth_attachment(d);
-                    if has_stencil { ri = ri.stencil_attachment(d); }
-                }
-                if self.qstats { self.vk.cmd_reset_query_pool(cb, self.qpool, 0, 1); }
-                self.vk.cmd_begin_rendering(cb, &ri);
-                self.prof_render_pass(ext);
-                if keep { self.pass_open = Some((self.rec.targets.clone(), self.rec.depth_target, ext)); }
-            }
             if self.qstats {
                 self.vk.cmd_begin_query(cb, self.qpool, 0, vk::QueryControlFlags::empty());
             }
@@ -3337,6 +3334,7 @@ impl Backend for VulkanBackend {
         // the last batch that may use them. Descriptors written earlier may still name the views,
         // but the title no longer reads a destroyed resource through them (as on D3D12).
         if let Some(img) = self.images.remove(&id) {
+            self.pending_clears.discard_for(id);
             let mut views = self.take_views(img.image);
             let indexed = self.attach_of.remove(&img.image);
             let akeys: Vec<(ViewKey, u32)> = match indexed {
@@ -3910,6 +3908,7 @@ impl Backend for VulkanBackend {
         }
     }
     fn end_list(&mut self, _list: Id) {
+        if let Some(cb) = self.cb { self.flush_pending_clears(cb); }
         self.tlcap_list_end(); self.twins_to_depth();
         self.textures_back();
         let (d0, w0, i0, ref is0) = self.list_start;
