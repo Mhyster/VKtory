@@ -21,6 +21,60 @@
 use super::*;
 use std::ops::Range;
 
+/// A pre-decoded label write or value wait recorded on `vkback-decode` so the renderer's
+/// `lists_wait` and `label_writes` skip scanning every command of every list at Execute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SyncOp {
+    Write { address: u64, value: u64 },
+    Wait(ValueWait),
+}
+
+/// A closed list's recording together with its pre-scanned sync ops (`Write32`, `Write64`,
+/// `WaitValue`, `WaitValue64`) and final per-address label writes.
+#[derive(Default)]
+pub(super) struct ClosedList {
+    pub(super) recs: Vec<Rec>,
+    /// Sync ops in recording order, tagged with their index in `recs`.
+    pub(super) sync: Vec<(usize, SyncOp)>,
+    /// Final `(address, value)` label writes over the whole list (last write per address wins).
+    pub(super) label_writes: Vec<(u64, u64)>,
+    /// Whether `sync` contains at least one `SyncOp::Wait`.
+    pub(super) has_waits: bool,
+}
+
+impl ClosedList {
+    fn push(&mut self, rec: Rec) {
+        let idx = self.recs.len();
+        if matches!(Entry::from_u16(rec.entry), Some(Entry::Write32 | Entry::Write64 | Entry::WaitValue | Entry::WaitValue64))
+            && let Ok(decoded) = decode::decode_call(rec.entry, rec.this, &rec.args)
+        {
+            match decoded.call {
+                Call::Write32 { address, value, .. } => {
+                    let v = u64::from(value);
+                    self.sync.push((idx, SyncOp::Write { address, value: v }));
+                    self.label_writes.retain(|x| x.0 != address);
+                    self.label_writes.push((address, v));
+                }
+                Call::Write64 { address, value, b: 0, .. } => {
+                    self.sync.push((idx, SyncOp::Write { address, value }));
+                    self.label_writes.retain(|x| x.0 != address);
+                    self.label_writes.push((address, value));
+                }
+                Call::WaitValue { address, op, value } => {
+                    self.sync.push((idx, SyncOp::Wait(ValueWait { address, op, value, wide: false })));
+                    self.has_waits = true;
+                }
+                Call::WaitValue64 { address, op, value } => {
+                    self.sync.push((idx, SyncOp::Wait(ValueWait { address, op, value, wide: true })));
+                    self.has_waits = true;
+                }
+                _ => {}
+            }
+        }
+        self.recs.push(rec);
+    }
+}
+
 /// One event of a batch that the renderer acts on.
 pub(super) enum Item {
     /// Handled from the batch's bytes: creations, releases, written title memory, calls that are
@@ -28,7 +82,7 @@ pub(super) enum Item {
     Event { kind: u8, seq: u64, at: Range<usize> },
     /// An Execute (`at`: its payload) with the slots read before it (victory-gpu's index slots)
     /// and, per list it names, the recording closed when the Execute came (None: not closed).
-    Execute { seq: u64, at: Range<usize>, slots: Vec<SlotRead>, lists: Vec<Option<Arc<Vec<Rec>>>> },
+    Execute { seq: u64, at: Range<usize>, slots: Vec<SlotRead>, lists: Vec<Option<Arc<ClosedList>>> },
 }
 
 /// A batch after the list stage.
@@ -59,11 +113,11 @@ const BIG_SLOTS: usize = 512;
 pub struct Decoder {
     pending: Vec<SlotRead>,
     pending_targets: Vec<(u64, [u8; TargetRecord::SIZE])>,
-    open: HashMap<u64, Vec<Rec>>,
+    open: HashMap<u64, ClosedList>,
     /// Closed lists' recordings, shared with the Executes that name them (`Item::Execute`) and the
     /// parts of them a queue holds (`Held::Part`): a Reset records into another Vec while those
     /// still read the old one.
-    closed: HashMap<u64, Arc<Vec<Rec>>>,
+    closed: HashMap<u64, Arc<ClosedList>>,
     /// Emptied slot-read buffers of re-recorded lists, for the next calls' records: a fresh
     /// buffer per call and its free at the list's next recording were most of the renderer's
     /// allocator time (perf-2 p16). At most `SLOT_POOL` kept.
@@ -73,7 +127,7 @@ pub struct Decoder {
     /// buffers stay with a call's record for a frame or longer and must stay small.
     big_pool: Vec<Vec<SlotRead>>,
     /// Emptied recordings whose list was not the next to be reset.
-    list_pool: Vec<Vec<Rec>>,
+    list_pool: Vec<ClosedList>,
     /// Emptied item lists of handled batches.
     item_pool: Vec<Vec<Item>>,
 }
@@ -236,24 +290,27 @@ impl Decoder {
     }
 
     /// Empties a list's records, keeping their slot-read buffers; returns the empty list.
-    fn recycle(&mut self, mut old: Vec<Rec>) -> Vec<Rec> {
-        for r in old.drain(..) {
+    fn recycle(&mut self, mut old: ClosedList) -> ClosedList {
+        for r in old.recs.drain(..) {
             self.keep_slots(r.slots);
         }
+        old.sync.clear();
+        old.label_writes.clear();
+        old.has_waits = false;
         old
     }
 
     /// A recording nothing records into any more: emptied and kept for a later list.
-    fn spare(&mut self, v: Vec<Rec>) {
+    fn spare(&mut self, v: ClosedList) {
         const LIST_POOL: usize = 1024;
         let v = self.recycle(v);
-        if v.capacity() > 0 && self.list_pool.len() < LIST_POOL {
+        if v.recs.capacity() > 0 && self.list_pool.len() < LIST_POOL {
             self.list_pool.push(v);
         }
     }
 
     /// A closed recording one holder is done with: reused if that was the last.
-    fn spent(&mut self, v: Arc<Vec<Rec>>) {
+    fn spent(&mut self, v: Arc<ClosedList>) {
         if let Ok(v) = Arc::try_unwrap(v) {
             self.spare(v);
         }
@@ -342,7 +399,7 @@ mod tests {
         let Item::Execute { seq, slots, lists, at } = &d.items[0] else { panic!("the first item is the Execute") };
         assert_eq!((*seq, slots.len()), (11, 5));
         assert!(matches!(decode::decode_call(Entry::Execute as u16, 0x900, &d.bytes[at.clone()][10..]).unwrap().call, Call::Execute { lists } if lists == [a, never, b]));
-        let seqs = |i: usize| lists[i].as_ref().map(|l| l.iter().map(|r| (r.seq, r.slots.len())).collect::<Vec<_>>());
+        let seqs = |i: usize| lists[i].as_ref().map(|l| l.recs.iter().map(|r| (r.seq, r.slots.len())).collect::<Vec<_>>());
         assert_eq!(seqs(0), Some(vec![(1, 0), (4, 2), (9, 0)]));
         assert_eq!(seqs(1), None);
         assert_eq!(seqs(2), Some(vec![(2, 0), (5, 0), (7, 3), (8, 0)]));
@@ -371,7 +428,7 @@ mod tests {
         let mut dec = Decoder::default();
         let d = dec.decode(s);
         let lens: Vec<Option<usize>> = d.items.iter().filter_map(|i| match i {
-            Item::Execute { lists, .. } => Some(lists[0].as_ref().map(|l| l.len())),
+            Item::Execute { lists, .. } => Some(lists[0].as_ref().map(|l| l.recs.len())),
             _ => None,
         }).collect();
         assert_eq!(lens, vec![Some(3), Some(3), Some(2), None]);
@@ -403,5 +460,59 @@ mod tests {
         assert_eq!(n, vec![BIG_SLOTS + 1, 0]);
         dec.reuse(d);
         assert_eq!(dec.big_pool.len(), 1);
+    }
+
+    #[test]
+    fn prescanned_sync_ops_and_cut_label_writes_match_full_scan() {
+        let a = 0xA0u64;
+        let mut s = vec![];
+        call(&mut s, 1, Entry::ListReset as u16, a, &[0; 16]);
+        // Write32: address (u64), value (u32), a (u32), b (u32) = 20 bytes
+        let mut w1 = vec![];
+        w1.extend_from_slice(&0x2000u64.to_le_bytes());
+        w1.extend_from_slice(&11u32.to_le_bytes());
+        w1.extend_from_slice(&0u32.to_le_bytes());
+        w1.extend_from_slice(&0u32.to_le_bytes());
+        call(&mut s, 2, Entry::Write32 as u16, a, &w1);
+        call(&mut s, 3, Entry::Draw as u16, a, &[0; 16]);
+        // WaitValue: address (u64), op (u32), value (u64) = 20 bytes
+        let mut wt = vec![];
+        wt.extend_from_slice(&0x3000u64.to_le_bytes());
+        wt.extend_from_slice(&3u32.to_le_bytes());
+        wt.extend_from_slice(&7u64.to_le_bytes());
+        call(&mut s, 4, Entry::WaitValue as u16, a, &wt);
+        // Second Write32 to same address (overwrites 11 -> 22) + Write64 to new address 0x4000.
+        let mut w2 = vec![];
+        w2.extend_from_slice(&0x2000u64.to_le_bytes());
+        w2.extend_from_slice(&22u32.to_le_bytes());
+        w2.extend_from_slice(&0u32.to_le_bytes());
+        w2.extend_from_slice(&0u32.to_le_bytes());
+        call(&mut s, 5, Entry::Write32 as u16, a, &w2);
+        let mut w3 = vec![];
+        w3.extend_from_slice(&0x4000u64.to_le_bytes());
+        w3.extend_from_slice(&99u64.to_le_bytes());
+        w3.extend_from_slice(&0u32.to_le_bytes()); // a
+        w3.extend_from_slice(&0u32.to_le_bytes()); // b == 0
+        call(&mut s, 6, Entry::Write64 as u16, a, &w3);
+        call(&mut s, 7, Entry::ListClose as u16, a, &[]);
+        execute(&mut s, 8, 0x900, &[a]);
+
+        let mut dec = Decoder::default();
+        let d = dec.decode(s);
+        let Item::Execute { lists, .. } = &d.items[0] else { panic!() };
+        let cl = lists[0].as_ref().unwrap();
+        assert!(cl.has_waits);
+        assert_eq!(cl.sync.len(), 4);
+        assert_eq!(cl.label_writes, vec![(0x2000, 22), (0x4000, 99)]);
+        assert_eq!(cl.label_writes, super::label_writes_of(cl.recs.iter()));
+
+        let parts = super::listcut::cut_closed(cl);
+        assert_eq!(parts.len(), 2);
+        for (_, cut) in &parts {
+            assert_eq!(
+                super::label_writes_in_cut(&cl.sync, cut),
+                super::label_writes_of(cut.picks().map(|(i, _)| &cl.recs[i]))
+            );
+        }
     }
 }

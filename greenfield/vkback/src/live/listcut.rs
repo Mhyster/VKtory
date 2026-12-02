@@ -1,6 +1,7 @@
 //! Cutting a list at its value waits into parts (victory-gpu `list::cut`), as indices into the
 //! list's recording (`Cut`); moved out of live.rs (rule 4) when the parts stopped copying Recs.
 
+use super::liststage::ClosedList;
 use super::{Rec, ValueWait};
 use frame::decode::{self, Call};
 
@@ -52,6 +53,20 @@ impl Cut {
             .chain(self.body.iter().map(|&i| (i as usize, true)))
             .chain(self.close.map(|i| (i as usize, true)))
     }
+
+    /// Whether `idx` is one of the body calls executed by this cut part (`body` is sorted).
+    pub(super) fn has_body(&self, idx: u32) -> bool {
+        self.body.binary_search(&idx).is_ok()
+    }
+}
+
+/// Fast path over [`cut_parts`]: a closed list with no `WaitValue`/`WaitValue64` calls needs no
+/// per-call decoding on the renderer thread and runs as one whole part.
+pub(super) fn cut_closed(list: &ClosedList) -> Vec<(Vec<ValueWait>, Cut)> {
+    if !list.has_waits {
+        return whole(list.recs.len());
+    }
+    cut_parts(&list.recs)
 }
 
 /// victory-gpu `list::cut`: a list cut at its value waits into parts, each with the waits it

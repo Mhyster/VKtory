@@ -32,7 +32,7 @@ mod slots;
 mod storestart;
 mod present;
 pub use liststage::{Decoded, Decoder};
-use liststage::Item;
+use liststage::{ClosedList, Item, SyncOp};
 
 /// Runs container jobs in order on one thread (`event_inner`, pipeline creations): the title's
 /// containers are hashed there (`shaderstore::write_created`). The thread touches no file.
@@ -97,7 +97,7 @@ struct Rec {
 }
 
 /// A list's wait for a memory value (`WaitValue`, `WaitValue64`), as victory-gpu's `ValueWait`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ValueWait {
     address: u64,
     op: u32,
@@ -126,7 +126,7 @@ impl ValueWait {
 /// What a queue holds behind a wait not yet met (victory-gpu `queue::Held`): parts of lists cut at
 /// their value waits, signals and fence waits, in the order the queue was given them.
 enum Held {
-    Part { list: u64, src: std::sync::Arc<Vec<Rec>>, cut: Cut, gate: Vec<ValueWait> },
+    Part { list: u64, src: std::sync::Arc<ClosedList>, cut: Cut, gate: Vec<ValueWait> },
     Signal { fence: u64, value: u64 },
     Wait { fence: u64, value: u64 },
     /// A page-mapping copy (`CopyPageMappingsBatchX`) by its event number: a queue operation on the
@@ -137,7 +137,7 @@ enum Held {
 }
 
 mod listcut;
-use listcut::{cut_parts, Cut};
+use listcut::{cut_closed, Cut};
 
 pub use crate::selfread::{peek_small, read_self};
 use crate::selfread::UMEM;
@@ -559,7 +559,7 @@ impl Live {
 
     /// A call that is not a list's (those stay in the list stage, liststage.rs). `slots`, `lists`: an
     /// Execute's (`Item::Execute`).
-    fn call(&mut self, seq: u64, entry: u16, this: u64, args: &[u8], slots: &[SlotRead], lists: &[Option<Arc<Vec<Rec>>>]) {
+    fn call(&mut self, seq: u64, entry: u16, this: u64, args: &[u8], slots: &[SlotRead], lists: &[Option<Arc<ClosedList>>]) {
         let t0 = crate::tick::Tick::now();
         let Ok(rec) = decode::decode_call(entry, this, args) else {
             self.stats.decode_errors += 1;
@@ -619,7 +619,7 @@ impl Live {
         }
     }
 
-    fn call_inner(&mut self, seq: u64, this: u64, call: &Call, slots: &[SlotRead], recs: &[Option<Arc<Vec<Rec>>>]) {
+    fn call_inner(&mut self, seq: u64, this: u64, call: &Call, slots: &[SlotRead], recs: &[Option<Arc<ClosedList>>]) {
         match call {
             Call::Execute { lists } => {
                 // Each list's recording as closed when the Execute came (liststage.rs), by its place in `lists`.
@@ -655,7 +655,7 @@ impl Live {
                             continue;
                         }
                         let Some(v) = closed(i).cloned() else { continue };
-                        let parts = cut_parts(&v);
+                        let parts = cut_closed(&v);
                         let q = self.held.entry(this).or_default();
                         for (gate, cut) in parts {
                             q.push_back(Held::Part { list: l, src: v.clone(), cut, gate });
@@ -674,7 +674,7 @@ impl Live {
                         if self.obj(l, seq).is_none() {
                             continue;
                         }
-                        self.run_list(l, v, (0..v.len()).map(|i| (i, true)));
+                        self.run_list(l, &v.recs, (0..v.recs.len()).map(|i| (i, true)));
                         self.stats.lists_run += 1;
                         ran.push(l);
                         ran_recs.push(v);
@@ -682,7 +682,7 @@ impl Live {
                     self.be.submit(this, &ran);
                     let serial = self.be.submitted_serial();
                     for v in ran_recs {
-                        for (a, val) in label_writes_of(v.iter()) {
+                        for &(a, val) in &v.label_writes {
                             self.label_writes.insert(a, (val, serial));
                         }
                     }
@@ -845,33 +845,27 @@ impl Live {
     }
 
     /// Whether any of the lists has a value wait not met at its place (writes earlier in the
-    /// submission count, as they run before it).
-    fn lists_wait(&self, lists: &[Option<Arc<Vec<Rec>>>]) -> bool {
+    /// submission count, as they run before it). Walks only the pre-scanned `ClosedList::sync`
+    /// entries built on `vkback-decode` instead of scanning every command on the renderer thread.
+    fn lists_wait(&self, lists: &[Option<Arc<ClosedList>>]) -> bool {
+        if !lists.iter().flatten().any(|l| l.has_waits) {
+            return false;
+        }
         let done = self.be.completed_serial();
         let mut local: HashMap<u64, u64> = HashMap::new();
-        for c in lists.iter().flatten().flat_map(|v| v.iter()) {
-            // Only the wait and write calls matter; decoding the rest is skipped.
-            if !matches!(Entry::from_u16(c.entry), Some(Entry::Write32 | Entry::Write64 | Entry::WaitValue | Entry::WaitValue64)) {
-                continue;
-            }
-            let Ok(rec) = decode::decode_call(c.entry, c.this, &c.args) else { continue };
-            match rec.call {
-                Call::Write32 { address, value, .. } => {
-                    local.insert(address, u64::from(value));
-                }
-                Call::Write64 { address, value, b: 0, .. } => {
+        for &(_, op) in lists.iter().flatten().flat_map(|v| v.sync.iter()) {
+            match op {
+                SyncOp::Write { address, value } => {
                     local.insert(address, value);
                 }
-                Call::WaitValue { address, op, value } | Call::WaitValue64 { address, op, value } => {
-                    let w = ValueWait { address, op, value, wide: matches!(rec.call, Call::WaitValue64 { .. }) };
-                    if local.get(&address).is_some_and(|&v| w.holds_for(v)) {
+                SyncOp::Wait(w) => {
+                    if local.get(&w.address).is_some_and(|&v| w.holds_for(v)) {
                         continue;
                     }
                     if !self.value_met(&w, done) {
                         return true;
                     }
                 }
-                _ => {}
             }
         }
         false
@@ -926,11 +920,11 @@ impl Live {
                     moved = true;
                     match self.held.get_mut(&q).and_then(|h| h.pop_front()) {
                         Some(Held::Part { list, src, cut, .. }) => {
-                            self.run_list(list, &src, cut.picks());
+                            self.run_list(list, &src.recs, cut.picks());
                             self.stats.lists_run += 1;
                             self.be.submit(q, &[list]);
                             let serial = self.be.submitted_serial();
-                            for (a, v) in label_writes_of(cut.picks().map(|(i, _)| &src[i])) {
+                            for (a, v) in label_writes_in_cut(&src.sync, &cut) {
                                 self.label_writes.insert(a, (v, serial));
                             }
                         }
@@ -1331,6 +1325,20 @@ fn o_latest_alive(objects: &ObjectTable, id: u64, created: u64) -> bool {
     objects.latest(id).is_some_and(|o| o.gone.is_none() && o.created == created)
 }
 
+fn label_writes_in_cut(sync: &[(usize, SyncOp)], cut: &Cut) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for &(idx, op) in sync {
+        if let SyncOp::Write { address, value } = op
+            && cut.has_body(idx as u32)
+        {
+            out.retain(|x| x.0 != address);
+            out.push((address, value));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 fn label_writes_of<'a>(calls: impl Iterator<Item = &'a Rec>) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = vec![];
     for c in calls {
