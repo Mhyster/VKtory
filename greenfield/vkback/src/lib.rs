@@ -534,6 +534,7 @@ pub struct VulkanBackend {
     /// Live: textures by console tiling (linear, swizzled, XOR host-rendered, other, XOR from title memory) at creation.
     pub tex_tiling: [u64; 5],
     pub(crate) tex_in_place: imgmake::InPlace,
+    pub(crate) img_cache: imgmake::ImgCache,
     /// The pipeline cache (saved under ~/.cache/victory/vkback, `pipejob`), and when it was last
     /// saved with how many pipelines built then.
     pcache: vk::PipelineCache,
@@ -874,6 +875,7 @@ impl VulkanBackend {
                 inflight_temps: vec![],
                 tex_tiling: [0; 5],
                 tex_in_place: Default::default(),
+                img_cache: Default::default(),
                 pcache: vk::PipelineCache::null(),
                 pcache_path: None,
                 pcache_off: None,
@@ -1314,21 +1316,7 @@ impl VulkanBackend {
             // In place, so the list keeps its capacity: a partition into two new Vecs was a fresh
             // allocation per retire, 10 % of the renderer's minor faults (streaming.md, hand-off 4).
             let passed: Vec<_> = self.retired.extract_if(.., |r| r.0 <= done).collect();
-            for (_, views, img) in passed {
-                unsafe {
-                    for v in views {
-                        self.d.dev.destroy_image_view(v, None);
-                    }
-                    if let Some(i) = img {
-                        self.d.dev.destroy_image(i.image, None);
-                        self.d.dev.free_memory(i.mem, None);
-                        if let Some(p) = self.arena_of.remove(&i.image) {
-                            self.arena.free(p);
-                        }
-                        self.life.image_freed(i.image);
-                    }
-                }
-            }
+            self.retire_passed_images(passed);
         }
     }
 
@@ -4080,6 +4068,7 @@ impl Drop for VulkanBackend {
                 self.d.dev.destroy_image(i.image, None);
                 self.d.dev.free_memory(i.mem, None);
             }
+            self.drain_img_pool(None);
             for b in [self.strides.take(), self.zero_buf.take(), self.fill_zeros.take()].into_iter().flatten() {
                 self.d.free_buf(b);
             }

@@ -119,6 +119,11 @@ impl Arena {
         self.fresh.contains_key(&image)
     }
 
+    /// Whether any already-ready block of memory type `ty` has a free range of at least `size`.
+    pub fn can_fit_ready(&self, ty: u32, size: u64, done: u64) -> bool {
+        self.blocks.iter().any(|b| b.ty == ty && b.ready <= done && b.largest() >= size)
+    }
+
     /// Blocks held and bytes free in them (diagnostics).
     pub fn usage(&self) -> (usize, u64) {
         (self.blocks.len(), self.blocks.iter().map(|b| b.free.values().sum::<u64>()).sum())
@@ -503,6 +508,9 @@ impl crate::VulkanBackend {
             // (GTT blocks are cleared by the CPU in the kernel) or the wait for the maker's, the rest is the
             // first fit (and asking the maker ahead).
             self.arena.take_made(self.serial + 1);
+            if !self.arena.can_fit_ready(ty, req.size, done) {
+                self.drain_img_pool(Some(!self.device_local(ty)));
+            }
             let (t0, n0) = (crate::tick::Tick::now(), self.arena.blocks());
             let got = self.arena.alloc(&self.d.dev, ty, req, done, self.serial + 1);
             if self.arena.blocks() > n0 {

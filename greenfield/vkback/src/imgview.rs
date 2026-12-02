@@ -19,7 +19,7 @@ impl VulkanBackend {
         );
         // A view in a format the image's usage does not all apply to (an R9G9B9E5 view of an
         // R32_UINT storage texture, `alias_at`): sampled only.
-        let feats = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, key.fmt) }.optimal_tiling_features;
+        let feats = self.format_props(key.fmt).optimal_tiling_features;
         let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
         if !depth && !feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
             ci = ci.push_next(&mut usage);

@@ -156,6 +156,7 @@ impl VulkanBackend {
         if over < -2 * pct {
             return false;
         }
+        self.drain_img_pool(Some(gtt));
         let ms = if over <= 5 * pct { 5000 } else { 1500 };
         self.let_go(over + 5 * pct, ms, gtt)
     }

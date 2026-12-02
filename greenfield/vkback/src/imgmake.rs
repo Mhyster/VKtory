@@ -21,7 +21,192 @@ pub(crate) struct InPlace {
     pub(crate) skips: [u64; LINEAR_SKIP_REASONS.len()],
 }
 
+/// Maximum retired streaming images held in [`ImgPool`] for immediate reuse.
+const MAX_POOL_IMAGES: usize = 128;
+/// Maximum total arena bytes held in [`ImgPool`] (32 MiB; drained immediately on memory pressure).
+const MAX_POOL_BYTES: u64 = 32 << 20;
+/// Largest single image kept in [`ImgPool`] (8 MiB; bigger images return to the arena at once).
+const MAX_ENTRY_BYTES: u64 = 8 << 20;
+
+/// Exact Vulkan creation key + heap placement of a reusable arena-backed streaming texture image.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct ImgReuseKey {
+    pub(crate) ty: vk::ImageType,
+    pub(crate) fmt: vk::Format,
+    pub(crate) extent: vk::Extent3D,
+    pub(crate) mips: u32,
+    pub(crate) layers: u32,
+    pub(crate) samples: u32,
+    pub(crate) usage: vk::ImageUsageFlags,
+    pub(crate) flags: vk::ImageCreateFlags,
+    pub(crate) gtt: bool,
+}
+
+/// Bounded pool of retired, GPU-idle, arena-backed streaming `vk::Image` handles (already in
+/// `GENERAL` layout with all old views destroyed) keyed by [`ImgReuseKey`].
+#[derive(Default)]
+pub(crate) struct ImgPool {
+    by_key: fx::FxMap<ImgReuseKey, Vec<(Img, u64)>>,
+    order: std::collections::VecDeque<(ImgReuseKey, vk::Image, u64)>,
+    count: usize,
+    bytes: u64,
+}
+
+impl ImgPool {
+    /// Parks a retired arena-backed image for reuse and returns any images that must be destroyed
+    /// immediately (either the entry itself if it exceeds `MAX_ENTRY_BYTES`, or oldest entries
+    /// evicted to stay within `MAX_POOL_IMAGES` / `MAX_POOL_BYTES`).
+    pub(crate) fn push(&mut self, key: ImgReuseKey, img: Img, bytes: u64) -> Vec<Img> {
+        if bytes > MAX_ENTRY_BYTES {
+            return vec![img];
+        }
+        let mut evicted = Vec::new();
+        while (self.count >= MAX_POOL_IMAGES || self.bytes + bytes > MAX_POOL_BYTES)
+            && let Some((old_key, old_handle, old_bytes)) = self.order.pop_front()
+        {
+            if let Some(bucket) = self.by_key.get_mut(&old_key)
+                && let Some(pos) = bucket.iter().position(|(i, _)| i.image == old_handle)
+            {
+                let (old_img, _) = bucket.remove(pos);
+                if bucket.is_empty() {
+                    self.by_key.remove(&old_key);
+                }
+                self.count -= 1;
+                self.bytes -= old_bytes;
+                evicted.push(old_img);
+            }
+        }
+        self.by_key.entry(key).or_default().push((img, bytes));
+        self.order.push_back((key, img.image, bytes));
+        self.count += 1;
+        self.bytes += bytes;
+        evicted
+    }
+
+    /// Takes a pooled image matching `key` exactly (LIFO for cache warmth).
+    pub(crate) fn take(&mut self, key: &ImgReuseKey) -> Option<Img> {
+        let bucket = self.by_key.get_mut(key)?;
+        let (img, bytes) = bucket.pop()?;
+        if bucket.is_empty() {
+            self.by_key.remove(key);
+        }
+        self.count -= 1;
+        self.bytes -= bytes;
+        // Lazily drop stale `order` entries only if `order` grows past 2x `count` + 64.
+        if self.order.len() > self.count * 2 + 64 {
+            let live: fx::FxSet<vk::Image> = self.by_key.values().flat_map(|v| v.iter().map(|(i, _)| i.image)).collect();
+            self.order.retain(|(_, h, _)| live.contains(h));
+        }
+        Some(img)
+    }
+
+    /// Drains pooled images matching `gtt_filter` (`None` = all heaps, `Some(true)` = GTT only,
+    /// `Some(false)` = VRAM only).
+    pub(crate) fn drain(&mut self, gtt_filter: Option<bool>) -> Vec<Img> {
+        let mut out = Vec::new();
+        match gtt_filter {
+            None => {
+                for (_, bucket) in self.by_key.drain() {
+                    out.extend(bucket.into_iter().map(|(i, _)| i));
+                }
+                self.order.clear();
+                self.count = 0;
+                self.bytes = 0;
+            }
+            Some(want_gtt) => {
+                let keys: Vec<ImgReuseKey> = self.by_key.keys().copied().filter(|k| k.gtt == want_gtt).collect();
+                for k in keys {
+                    if let Some(bucket) = self.by_key.remove(&k) {
+                        for (img, bytes) in bucket {
+                            self.count -= 1;
+                            self.bytes -= bytes;
+                            out.push(img);
+                        }
+                    }
+                }
+                self.order.retain(|(k, _, _)| k.gtt != want_gtt);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+/// Per-device immutable format-properties caches + bounded retired-image reuse pool.
+#[derive(Default)]
+pub(crate) struct ImgCache {
+    fmt_props: fx::FxMap<vk::Format, vk::FormatProperties>,
+    linear_ext_ok: fx::FxMap<(vk::Format, bool), bool>,
+    live_keys: fx::FxMap<vk::Image, ImgReuseKey>,
+    pool: ImgPool,
+}
+
 impl VulkanBackend {
+    /// Cached `vkGetPhysicalDeviceFormatProperties` for `fmt` (immutable for the physical device).
+    pub(crate) fn format_props(&mut self, fmt: vk::Format) -> vk::FormatProperties {
+        if let Some(&p) = self.img_cache.fmt_props.get(&fmt) {
+            return p;
+        }
+        // SAFETY: `self.d.phys` is a live physical device on `self.d.instance`.
+        let p = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) };
+        self.img_cache.fmt_props.insert(fmt, p);
+        p
+    }
+
+    /// Destroys one GPU-idle `Img`, freeing its device memory / arena slice and updating `life`.
+    fn destroy_idle_image(&mut self, i: Img) {
+        // SAFETY: the caller guarantees no in-flight GPU work references `i.image` or `i.mem`.
+        unsafe {
+            self.d.dev.destroy_image(i.image, None);
+            self.d.dev.free_memory(i.mem, None);
+        }
+        if let Some(p) = self.arena_of.remove(&i.image) {
+            self.arena.free(p);
+        }
+        self.life.image_freed(i.image);
+    }
+
+    /// Finishes retired entries whose timeline serial has passed: destroys views and either parks
+    /// reusable arena-backed streaming textures in `img_cache.pool` or destroys them immediately.
+    pub(crate) fn retire_passed_images(&mut self, passed: Vec<(u64, Vec<vk::ImageView>, Option<Img>)>) {
+        for (_, views, img) in passed {
+            for v in views {
+                // SAFETY: timeline serial passed, so no in-flight GPU work reads `v`.
+                unsafe { self.d.dev.destroy_image_view(v, None) };
+            }
+            if let Some(i) = img {
+                let key = self.img_cache.live_keys.remove(&i.image);
+                if self.live
+                    && let Some(key) = key
+                    && i.mem == vk::DeviceMemory::null()
+                    && let Some(&(_, _, bytes)) = self.arena_of.get(&i.image)
+                {
+                    let evicted = self.img_cache.pool.push(key, i, bytes);
+                    for old in evicted {
+                        self.destroy_idle_image(old);
+                    }
+                } else {
+                    self.destroy_idle_image(i);
+                }
+            }
+        }
+    }
+
+    /// Drains pooled retired images (`gtt`: `None` = all heaps, `Some(true)` = GTT, `Some(false)` = VRAM)
+    /// and returns their arena slices immediately.
+    pub(crate) fn drain_img_pool(&mut self, gtt: Option<bool>) {
+        if self.img_cache.pool.is_empty() {
+            return;
+        }
+        let drained = self.img_cache.pool.drain(gtt);
+        for i in drained {
+            self.destroy_idle_image(i);
+        }
+    }
+
     pub(crate) fn make_image(&mut self, desc: &ResourceDesc, id: u64, key: Option<frame::texture::TexKey>) -> Result<Img, String> {
         // Past the VRAM line, a texture filled from title memory goes to GTT (`texture_place`, srclife.rs); taken here
         // so no other image takes it.
@@ -60,7 +245,7 @@ impl VulkanBackend {
             }
         }
         let tp = crate::tick::Tick::now();
-        let props = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.optimal_tiling_features;
+        let props = self.format_props(fmt).optimal_tiling_features;
         self.pf("img:   of which format properties (vkGetPhysicalDeviceFormatProperties)", tp);
         let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
         let extended = self.storage_needs_extended_usage(desc, fmt, props);
@@ -83,6 +268,44 @@ impl VulkanBackend {
         if ty == vk::ImageType::TYPE_3D {
             flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
         }
+        let samples = desc.samples.max(1);
+        let reuse_key = (self.live && desc.flags & 7 == 0 && !is_depth).then_some(ImgReuseKey {
+            ty,
+            fmt,
+            extent,
+            mips,
+            layers,
+            samples,
+            usage,
+            flags,
+            gtt: gtt_wanted,
+        });
+        if let Some(rk) = reuse_key
+            && let Some(mut img) = self.img_cache.pool.take(&rk)
+        {
+            self.img_cache.live_keys.insert(img.image, rk);
+            img.desc = *desc;
+            img.base = base;
+            self.arena.made(img.image, self.serial);
+            self.pf_count("img:  reused from pool (count only)");
+            let t0 = crate::tick::Tick::now();
+            self.upload(id, &img, key)?;
+            self.pf("img:  upload (provider, fill prepare, record)", t0);
+            if !self.tex_filled(id) {
+                if crate::fmt::is_bc(fmt) {
+                    self.clear_compressed(img.image, desc, mips, layers)?;
+                } else {
+                    let image = img.image;
+                    let range = vk::ImageSubresourceRange::default().aspect_mask(aspect_of(fmt, true)).level_count(vk::REMAINING_MIP_LEVELS).layer_count(vk::REMAINING_ARRAY_LAYERS);
+                    let clear_color = vk::ClearColorValue::default();
+                    self.record_setup(|d, cb| {
+                        // SAFETY: `image` is already in `GENERAL` layout and `cb` is recording setup work.
+                        unsafe { d.dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &clear_color, &[range]) };
+                    })?;
+                }
+            }
+            return Ok(img);
+        }
         let ci = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(ty)
@@ -90,7 +313,7 @@ impl VulkanBackend {
             .extent(extent)
             .mip_levels(mips)
             .array_layers(layers)
-            .samples(vk::SampleCountFlags::from_raw(desc.samples.max(1)))
+            .samples(vk::SampleCountFlags::from_raw(samples))
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
@@ -115,6 +338,10 @@ impl VulkanBackend {
                     self.arena_of.insert(image, piece);
                     if gtt.is_some() {
                         self.life.in_gtt(image, req.size);
+                    }
+                    if let Some(rk) = reuse_key {
+                        let actual_rk = ImgReuseKey { gtt: gtt.is_some(), ..rk };
+                        self.img_cache.live_keys.insert(image, actual_rk);
                     }
                     vk::DeviceMemory::null()
                 }
@@ -204,7 +431,7 @@ impl VulkanBackend {
             return Ok(None);
         }
         let Some((mem, off, remaining, ty)) = self.tm.as_ref().and_then(|t| t.m.memory_of(address as usize)) else { self.tex_in_place.skips[11] += 1; return Ok(None) };
-        let feats = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.linear_tiling_features;
+        let feats = self.format_props(fmt).linear_tiling_features;
         if !feats.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) || (uav && !feats.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)) {
             self.tex_in_place.skips[12] += 1;
             return Ok(None);
@@ -217,18 +444,25 @@ impl VulkanBackend {
         // handle type (VUID-vkBindImageMemory-memory-02728) and the driver must support it for this
         // image (VUID-VkExportMemoryAllocateInfo-handleTypes-09860). RADV supports it for every linear
         // 2D colour format checked; where a driver does not, the usual (copying) image is made.
-        let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(umem::EXPORT);
-        let fmt_info = vk::PhysicalDeviceImageFormatInfo2::default()
-            .format(fmt)
-            .ty(vk::ImageType::TYPE_2D)
-            .tiling(vk::ImageTiling::LINEAR)
-            .usage(img_usage)
-            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
-            .push_next(&mut ext_info);
-        let mut ext_props = vk::ExternalImageFormatProperties::default();
-        let mut props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
-        let ext_ok = unsafe { self.d.instance.get_physical_device_image_format_properties2(self.d.phys, &fmt_info, &mut props) }.is_ok()
-            && ext_props.external_memory_properties.compatible_handle_types.contains(umem::EXPORT);
+        let ext_ok = if let Some(&cached) = self.img_cache.linear_ext_ok.get(&(fmt, uav)) {
+            cached
+        } else {
+            let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(umem::EXPORT);
+            let fmt_info = vk::PhysicalDeviceImageFormatInfo2::default()
+                .format(fmt)
+                .ty(vk::ImageType::TYPE_2D)
+                .tiling(vk::ImageTiling::LINEAR)
+                .usage(img_usage)
+                .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
+                .push_next(&mut ext_info);
+            let mut ext_props = vk::ExternalImageFormatProperties::default();
+            let mut props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
+            // SAFETY: `self.d.phys` is a live physical device and `fmt_info`/`props` are valid structs.
+            let ok = unsafe { self.d.instance.get_physical_device_image_format_properties2(self.d.phys, &fmt_info, &mut props) }.is_ok()
+                && ext_props.external_memory_properties.compatible_handle_types.contains(umem::EXPORT);
+            self.img_cache.linear_ext_ok.insert((fmt, uav), ok);
+            ok
+        };
         if !ext_ok {
             self.tex_in_place.skips[13] += 1;
             self.note("linear texture not in place: the driver offers no image of the exported handle type", || format!("{w}x{h} fmt {fmt:?}"));
@@ -293,5 +527,79 @@ impl VulkanBackend {
     pub(crate) fn linear_skip_report(&self) -> String {
         LINEAR_SKIP_REASONS.iter().zip(self.tex_in_place.skips).filter(|(_, n)| *n != 0)
             .map(|(name, n)| format!("{name} {n}")).collect::<Vec<_>>().join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    fn dummy_img(raw: u64) -> Img {
+        Img {
+            image: vk::Image::from_raw(raw),
+            mem: vk::DeviceMemory::null(),
+            desc: ResourceDesc { dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array: 1, mips: 1, format: 87, samples: 1, quality: 0, layout: 0, flags: 0 },
+            fmt: vk::Format::B8G8R8A8_UNORM,
+            bpp: 4,
+            layers: 1,
+            mips: 1,
+            depth: false,
+            base: 0,
+        }
+    }
+
+    fn key(width: u32, gtt: bool) -> ImgReuseKey {
+        ImgReuseKey {
+            ty: vk::ImageType::TYPE_2D,
+            fmt: vk::Format::B8G8R8A8_UNORM,
+            extent: vk::Extent3D { width, height: 256, depth: 1 },
+            mips: 1,
+            layers: 1,
+            samples: 1,
+            usage: vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            flags: vk::ImageCreateFlags::MUTABLE_FORMAT,
+            gtt,
+        }
+    }
+
+    #[test]
+    fn img_pool_reuses_exact_key_respects_caps_and_drains_by_heap() {
+        let mut pool = ImgPool::default();
+        let k_vram = key(256, false);
+        let k_gtt = key(256, true);
+        let k_other = key(512, false);
+
+        // Oversized entry (> MAX_ENTRY_BYTES) is returned immediately without pooling.
+        let big = pool.push(k_vram, dummy_img(1), MAX_ENTRY_BYTES + 1);
+        assert_eq!(big.len(), 1);
+        assert!(pool.is_empty());
+
+        // Exact key matches LIFO; different heap or extent does not match.
+        assert!(pool.push(k_vram, dummy_img(10), 256 << 10).is_empty());
+        assert!(pool.push(k_vram, dummy_img(11), 256 << 10).is_empty());
+        assert!(pool.push(k_gtt, dummy_img(20), 256 << 10).is_empty());
+        assert!(pool.take(&k_other).is_none());
+        assert_eq!(pool.take(&k_vram).unwrap().image.as_raw(), 11);
+        assert_eq!(pool.take(&k_gtt).unwrap().image.as_raw(), 20);
+        assert!(pool.take(&k_gtt).is_none());
+
+        // Byte cap evicts oldest entries FIFO so pooled bytes never exceed MAX_POOL_BYTES.
+        let mut evicted_total = 0;
+        for i in 0..8u64 {
+            evicted_total += pool.push(k_vram, dummy_img(100 + i), 6 << 20).len();
+        }
+        assert!(evicted_total > 0);
+        assert!(pool.bytes <= MAX_POOL_BYTES);
+        assert!(pool.count <= MAX_POOL_IMAGES);
+
+        // Heap-selective drain frees only the requested heap.
+        assert!(pool.push(k_gtt, dummy_img(200), 1 << 20).is_empty());
+        let gtt_drained = pool.drain(Some(true));
+        assert_eq!(gtt_drained.len(), 1);
+        assert_eq!(gtt_drained[0].image.as_raw(), 200);
+        assert!(!pool.is_empty());
+        assert!(!pool.drain(None).is_empty());
+        assert!(pool.is_empty());
     }
 }
