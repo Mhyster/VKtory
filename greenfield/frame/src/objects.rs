@@ -103,25 +103,22 @@ pub struct ObjectTable {
     pub made_nothing: u64,
 }
 
-/// DXGI format to bytes per pixel (compressed formats: per 4x4 block / 16).
+/// DXGI format to bytes per pixel, derived from [`crate::tiling::format`] (compressed formats:
+/// block bytes / 16; depth-stencil formats: depth plane + 1-byte stencil plane; 96-bit RGB32: 12).
 fn bytes_per_pixel(f: u32) -> f64 {
-    match f {
-        2..=4 => 16.0,
-        5..=8 => 12.0,
-        9..=22 | 26..=29 => 8.0,
-        23..=25 | 30..=31 | 34..=40 | 41 | 44..=47 | 87..=93 | 97 => 4.0,
-        48..=59 | 85 | 86 => 2.0,
-        60..=65 => 1.0,
-        70..=72 | 79..=81 => 0.5,
-        73..=78 | 82..=84 | 94..=99 => 1.0,
-        _ => 4.0,
+    if matches!(f, 5..=8) {
+        return 12.0;
+    }
+    match crate::tiling::format(f) {
+        Some(info) => f64::from(info.bytes + u32::from(info.stencil)) / f64::from(info.block * info.block),
+        None => 4.0,
     }
 }
 
 /// A texture's bytes without the console's tiling padding (an estimate).
 pub fn texture_estimate(d: &ResourceDesc) -> u64 {
     let (mut w, mut h) = (d.width.max(1), u64::from(d.height.max(1)));
-    let depth = if d.dimension == 4 { u64::from(d.depth_or_array.max(1)) } else { 1 };
+    let mut depth = if d.dimension == 4 { u64::from(d.depth_or_array.max(1)) } else { 1 };
     let layers = if d.dimension == 4 { 1 } else { u64::from(d.depth_or_array.max(1)) };
     let bpp = bytes_per_pixel(d.format);
     let mut total = 0.0;
@@ -129,6 +126,7 @@ pub fn texture_estimate(d: &ResourceDesc) -> u64 {
         total += w as f64 * h as f64 * bpp * depth as f64;
         w = (w / 2).max(1);
         h = (h / 2).max(1);
+        depth = (depth / 2).max(1);
     }
     (total as u64) * layers * u64::from(d.samples.max(1))
 }
@@ -295,7 +293,8 @@ pub fn placed_heap_start(d: &[u8]) -> Option<u64> {
 
 #[cfg(test)]
 mod heap_tests {
-    use super::placed_heap_start;
+    use super::{bytes_per_pixel, placed_heap_start, texture_estimate};
+    use crate::d3d::ResourceDesc;
 
     fn desc(kind: u32, count: u32, address: u64, size: u64) -> Vec<u8> {
         let mut d = Vec::new();
@@ -316,5 +315,32 @@ mod heap_tests {
         assert_eq!(placed_heap_start(&desc(0, 64, 0, 64 * 32)), None);
         assert_eq!(placed_heap_start(&desc(0, 64, 0x1000, 64 * 32)[..16]), None);
         assert_eq!(placed_heap_start(&desc(9, 64, 0x1000, 64 * 32)), None);
+    }
+
+    #[test]
+    fn texture_estimate_uses_format_table_and_halves_3d_depth() {
+        // Formats previously mis-sized in the hand-written table:
+        assert_eq!(bytes_per_pixel(1), 16.0); // R32G32B32A32_TYPELESS
+        assert_eq!(bytes_per_pixel(6), 12.0); // R32G32B32_FLOAT
+        assert_eq!(bytes_per_pixel(26), 4.0); // R11G11B10_FLOAT (was 8.0)
+        assert_eq!(bytes_per_pixel(28), 4.0); // R8G8B8A8_UNORM (was 8.0)
+        assert_eq!(bytes_per_pixel(97), 1.0); // BC7_TYPELESS (was 4.0)
+        assert_eq!(bytes_per_pixel(115), 2.0); // B4G4R4A4_UNORM
+        assert_eq!(bytes_per_pixel(190), 1.0); // console 1-byte format
+        // 3D texture halves width, height and depth across mips: 4x4x4 + 2x2x2 + 1x1x1 = 73 texels * 4 B.
+        let d3 = ResourceDesc {
+            dimension: 4,
+            alignment: 0,
+            width: 4,
+            height: 4,
+            depth_or_array: 4,
+            mips: 3,
+            format: 28,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        assert_eq!(texture_estimate(&d3), 73 * 4);
     }
 }

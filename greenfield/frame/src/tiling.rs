@@ -161,6 +161,12 @@ pub struct Tail {
     pub y: u32,
 }
 
+use std::sync::OnceLock;
+
+type SwizzlePattern = [Vec<u32>; 3];
+
+static EMPTY_PATTERN: SwizzlePattern = [Vec::new(), Vec::new(), Vec::new()];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub desc: Desc,
@@ -179,8 +185,9 @@ pub struct Layout {
     pub first_tail_mip: u32,
     pub mips: Vec<Mip>,
     /// Byte offsets inside a block of each element coordinate bit, per
-    /// axis; empty for linear and unsupported modes.
-    pattern: [Vec<u32>; 3],
+    /// axis; shared across layouts of the same micro-tile kind, block size
+    /// and element size, empty for linear and unsupported modes.
+    pattern: &'static SwizzlePattern,
     /// The `SW_64KB_R_X` address equation where one exists
     /// ([`victory_formats::xor`]); then `pattern` is empty.
     xor: Option<victory_formats::xor::RenderXor>,
@@ -259,6 +266,19 @@ fn spread(bits: &[u32]) -> Vec<u32> {
         .collect()
 }
 
+/// Tables depend only on the micro-tile kind, block size and element size.
+/// Texture extents, mip placement and array slices only affect the base
+/// address, so layouts with the same key share these immutable tables
+/// (mirrors `victory_formats::texture::shared_pattern`).
+fn shared_pattern(kind: usize, element_log2: u32, block_log2: u32) -> &'static SwizzlePattern {
+    // Indexed by MICRO kind, block size (256 B, 4 KiB, 64 KiB), then element size.
+    static PATTERNS: [[[OnceLock<SwizzlePattern>; 5]; 3]; 3] =
+        [const { [const { [const { OnceLock::new() }; 5] }; 3] }; 3];
+    let block_index = ((block_log2 - 8) / 4) as usize;
+    PATTERNS[kind][block_index][element_log2 as usize]
+        .get_or_init(|| pattern(kind, element_log2, block_log2).map(|bits| spread(&bits)))
+}
+
 const MAX_MIPS: u32 = 16;
 
 /// The largest width, height and depth (or array size) accepted, in texels.
@@ -287,7 +307,10 @@ impl Layout {
             && d.samples.is_power_of_two()
             && d.samples <= 8
             && (d.samples == 1
-                || (d.dimension == Dimension::Tex2d && d.mips == 1 && d.swizzle != Swizzle::LINEAR))
+                || (d.block == 1
+                    && d.dimension == Dimension::Tex2d
+                    && d.mips == 1
+                    && d.swizzle != Swizzle::LINEAR))
             && (d.dimension != Dimension::Tex1d || d.height == 1)
             && (d.dimension != Dimension::Tex3d
                 || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
@@ -335,7 +358,7 @@ impl Layout {
             alignment: 256,
             first_tail_mip: d.mips,
             mips,
-            pattern: Default::default(),
+            pattern: &EMPTY_PATTERN,
             xor: None,
         }
     }
@@ -504,9 +527,9 @@ impl Layout {
             } else {
                 usize::from(d.swizzle.display())
             };
-            pattern(kind, element_log2, block_log2).map(|bits| spread(&bits))
+            shared_pattern(kind, element_log2, block_log2)
         } else {
-            Default::default()
+            &EMPTY_PATTERN
         };
         // The one XOR mode with a known equation, in the fork's scope (victory_formats::xor): one
         // 2D layer, one mip, one sample, uncompressed. The equation's own size must be this
@@ -955,7 +978,7 @@ impl Texture {
 
 #[cfg(test)]
 mod format_tests {
-    use super::format;
+    use super::{Desc, Dimension, Error, Layout, Swizzle, format};
 
     /// The console-only formats have element sizes, so a layout of them can be
     /// filled.
@@ -964,5 +987,50 @@ mod format_tests {
         assert_eq!(format(189).map(|f| f.bytes), Some(4));
         assert_eq!(format(190).map(|f| f.bytes), Some(1));
         assert_eq!(format(191).map(|f| f.bytes), Some(4));
+    }
+
+    #[test]
+    fn layouts_share_identical_swizzle_tables() {
+        let a = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 512,
+            height: 256,
+            depth: 1,
+            mips: 4,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        let b = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 1024,
+            height: 1024,
+            depth: 1,
+            mips: 1,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        assert!(std::ptr::eq(a.pattern, b.pattern));
+    }
+
+    #[test]
+    fn bc_formats_reject_multisampled_layouts() {
+        let err = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 16,
+            block: 4,
+            samples: 4,
+            swizzle: Swizzle::SW_64KB_S,
+        });
+        assert_eq!(err, Err(Error::Invalid));
     }
 }
