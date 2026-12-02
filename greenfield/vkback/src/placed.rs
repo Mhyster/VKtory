@@ -19,6 +19,27 @@ fn heads_meet(a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
     high < low.saturating_add(HEAD.min(low_end.saturating_sub(low)))
 }
 
+/// What [`VulkanBackend::hold_lower`] should do after updating `held_from` when an image exists.
+#[derive(Debug, PartialEq, Eq)]
+enum HoldAction {
+    /// Leave the existing image as it is (for example, `GPU_UNFILLED` or CPU-filled whose `img.base` already covers `want`).
+    Keep,
+    /// Retire and remove the existing image because `want < img_base`, regardless of fill state (`GPU_FILLED`, `GPU_UNFILLED`, CPU-filled, or unfilled).
+    Replace,
+    /// Existing image already covers `want` (`want >= img_base`) and was `GPU_FILLED`: refill lower levels in place.
+    Refill,
+}
+
+fn hold_action(img_base: u32, want: u32, lower_held: bool, gpu_filled: bool) -> HoldAction {
+    if want < img_base {
+        HoldAction::Replace
+    } else if lower_held && gpu_filled {
+        HoldAction::Refill
+    } else {
+        HoldAction::Keep
+    }
+}
+
 impl VulkanBackend {
     /// The texture the GPU writes at `address` that a view placed there with description `rd`
     /// shows: same size, levels and layers, texels of the same width (victory-gpu `alias_of`).
@@ -163,49 +184,61 @@ impl VulkanBackend {
         if !filled {
             return;
         }
-        let exists = self.images.contains_key(&id);
-        match self.held_from.get(&id).copied() {
-            None if !exists && !self.lazy.contains_key(&id) => {
-                if first > 0 {
-                    self.held_from.insert(id, first);
-                }
+        let img = self.images.get(&id).copied();
+        let held = self.held_from.get(&id).copied();
+        let below_base = img.is_some_and(|i| first < i.base);
+        let lower_held = held.is_some_and(|h| first < h);
+        if !below_base && !lower_held {
+            if held.is_none() && img.is_none() && !self.lazy.contains_key(&id) && first > 0 {
+                self.held_from.insert(id, first);
             }
-            Some(h) if first < h => {
-                if first == 0 {
-                    self.held_from.remove(&id);
-                } else {
-                    self.held_from.insert(id, first);
+            return;
+        }
+        if lower_held || (below_base && held.is_none_or(|h| first < h)) {
+            if first == 0 {
+                self.held_from.remove(&id);
+            } else {
+                self.held_from.insert(id, first);
+            }
+        }
+        let Some(img) = img else { return };
+        let tex_entry = self.tex_keys.get(&id).copied();
+        let k = tex_entry.map(|(k, _)| k).unwrap_or_else(|| self.tex_key_of(id));
+        let gpu_filled = tex_entry.is_some_and(|(_, state)| state == GPU_FILLED);
+        let want = if img.base > 0 { self.tex.as_mut().and_then(|p| p(&k)).map_or(0, |(info, _)| info.base_level(first)) } else { 0 };
+        match hold_action(img.base, want, lower_held, gpu_filled) {
+            HoldAction::Keep => {}
+            HoldAction::Replace => {
+                // The image lacks levels this view reads: it goes regardless of whether its prior
+                // fill succeeded (`GPU_FILLED`), was deferred (`GPU_UNFILLED`), or used the CPU path,
+                // and the caller makes one with them (victory-gpu replaces a host copy by one with
+                // more levels, resource.rs `REPLACED`). Its other slots read null until written
+                // again from title memory at the next Execute (`retry_slots`), by the heap being
+                // written now: slots of one texture in another heap stay null until the title writes
+                // them with other words (their words stay cached: which heap a slot index of the
+                // shared index space belongs to is not kept, audit A6; one shader-visible view heap
+                // at a time is the unproven assumption there).
+                let slots: Vec<u32> = self.img_slots.remove(&id).unwrap_or_default().into_iter().filter(|&s| s != index && self.slot_img.get(s as usize) == Some(&id)).collect();
+                self.count_remade(crate::remade::Why::Level, slots.len());
+                for s in slots {
+                    self.slot_set(s, None);
+                    self.write_null_slot(s);
+                    let at = heap + u64::from(s) * 32;
+                    self.uncache.push(at);
+                    self.retry_slots.push(at);
                 }
-                let (Some(img), Some(&(k, GPU_FILLED))) = (self.images.get(&id).copied(), self.tex_keys.get(&id)) else { return };
-                let want = self.tex.as_mut().and_then(|p| p(&k)).map_or(0, |(info, _)| info.base_level(first));
-                if want < img.base {
-                    // The image lacks levels this view reads: it goes, and the caller makes one with
-                    // them (victory-gpu replaces a host copy by one with more levels, resource.rs
-                    // `REPLACED`). Its other slots read null until written again from title memory
-                    // at the next Execute (`retry_slots`), by the heap being written now: slots of
-                    // one texture in another heap stay null until the title writes them with other
-                    // words (their words stay cached: which heap a slot index of the shared index
-                    // space belongs to is not kept, audit A6; one shader-visible view heap at a
-                    // time is the unproven assumption there).
-                    let slots: Vec<u32> = self.img_slots.remove(&id).unwrap_or_default().into_iter().filter(|&s| s != index && self.slot_img.get(s as usize) == Some(&id)).collect();
-                    self.count_remade(crate::remade::Why::Level, slots.len());
-                    for s in slots {
-                        self.slot_set(s, None);
-                        self.write_null_slot(s);
-                        let at = heap + u64::from(s) * 32;
-                        self.uncache.push(at);
-                        self.retry_slots.push(at);
-                    }
-                    self.images.remove(&id);
-                    let views = self.take_views(img.image);
-                    self.retire_image(img, views, "image replaced by one with more levels while descriptors show it");
-                    self.texw.remove(id);
-                    self.texw.publish();
-                    self.tex_keys.remove(&id);
-                    self.fill_info.remove(&id);
-                    self.base_replaced += 1;
-                    return;
-                }
+                self.images.remove(&id);
+                self.unnamed.remove(id);
+                let views = self.take_views(img.image);
+                self.retire_image(img, views, "image replaced by one with more levels while descriptors show it");
+                self.texw.remove(id);
+                self.texw.publish();
+                self.tex_keys.remove(&id);
+                self.fill_info.remove(&id);
+                self.base_replaced += 1;
+            }
+            HoldAction::Refill => {
+                let h = held.unwrap_or(first);
                 self.texw.remove(id);
                 self.tex_keys.remove(&id);
                 self.fill_info.remove(&id);
@@ -227,14 +260,13 @@ impl VulkanBackend {
                 }
                 self.held_refills += 1;
             }
-            _ => {}
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::heads_meet;
+    use super::{heads_meet, hold_action, HoldAction};
 
     /// The shapes of victory-gpu's `small_neighbours_stay` (71add4c99): 256-byte colour tables back
     /// to back do not meet; one starting inside another's bytes does; a large texture's head is its
@@ -258,5 +290,21 @@ mod tests {
         let big = 0xb_86bf_8000u64;
         assert!(heads_meet(big, big + 0x2c000, big + 0x800, big + 0x800 + 0x2c000));
         assert!(!heads_meet(big, big + 0x2c000, big + 0x2800, big + 0x2800 + 0x2c000));
+    }
+
+    #[test]
+    fn hold_action_replaces_below_base_images_even_when_not_gpu_filled() {
+        // An image made at base=4 whose first fill was refused (`GPU_UNFILLED`) or CPU-filled
+        // must still be replaced when a view starts lower (want=0 or want=2), never stranded.
+        assert_eq!(hold_action(4, 0, true, false), HoldAction::Replace);
+        assert_eq!(hold_action(4, 2, true, false), HoldAction::Replace);
+        assert_eq!(hold_action(4, 0, false, false), HoldAction::Replace);
+        assert_eq!(hold_action(4, 0, true, true), HoldAction::Replace);
+
+        // When the image already contains the requested base level, only GPU_FILLED refills in place.
+        assert_eq!(hold_action(0, 0, true, true), HoldAction::Refill);
+        assert_eq!(hold_action(2, 2, true, true), HoldAction::Refill);
+        assert_eq!(hold_action(0, 0, true, false), HoldAction::Keep);
+        assert_eq!(hold_action(2, 2, false, true), HoldAction::Keep);
     }
 }
