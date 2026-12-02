@@ -333,7 +333,7 @@ impl VulkanBackend {
                 // texture compute writes: the sky, the light probes) shows that texture, through
                 // a view of the other format, as victory-gpu's `alias_of` does; a texture filled
                 // from title memory, which nothing writes, read black.
-                let alias = if self.targets.at(address).is_some() {
+                let alias = if !self.targets.all_at(address).is_empty() {
                     let rd = ResourceDesc::from_words(r);
                     self.alias_at(address, &rd)
                 } else {

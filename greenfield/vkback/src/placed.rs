@@ -20,17 +20,24 @@ fn heads_meet(a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
 }
 
 impl VulkanBackend {
-    /// The texture the GPU writes at `address` that a view placed there with description `rd`
-    /// shows: same size, levels and layers, texels of the same width (victory-gpu `alias_of`).
+    /// The newest live texture the GPU writes at `address` that a view placed there with
+    /// description `rd` shows: same size, levels and layers, texels of the same width.
     pub(crate) fn alias_at(&self, address: u64, rd: &ResourceDesc) -> Option<u64> {
-        if rd.flags & 7 != 0 {
+        if address == 0 || rd.flags & 7 != 0 {
             return None;
         }
-        let id = self.targets.at(address)?;
-        let t = self.images.get(&id)?;
         let bpp = fmt::dxgi(rd.format, false)?.1;
-        let same = t.desc.width == rd.width && t.desc.height == rd.height && t.desc.depth_or_array == rd.depth_or_array && t.desc.mip_levels() == rd.mip_levels() && t.desc.dimension == rd.dimension && t.bpp == bpp && !t.depth;
-        same.then_some(id)
+        let mips = rd.mip_levels();
+        self.targets.all_at(address).iter().rev().copied().find(|&id| {
+            let Some(t) = self.images.get(&id) else { return false };
+            t.desc.width == rd.width
+                && t.desc.height == rd.height
+                && t.desc.depth_or_array == rd.depth_or_array
+                && t.desc.mip_levels() == mips
+                && t.desc.dimension == rd.dimension
+                && t.bpp == bpp
+                && !t.depth
+        })
     }
 
     /// The provider's key of texture `id`: its placed key, else its object.
