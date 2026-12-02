@@ -48,6 +48,8 @@ pub(crate) enum Place {
 pub(crate) struct Life {
     /// The next `make_image` takes GTT memory (`Place::Gtt`), taken by it.
     pub(crate) next_in_gtt: bool,
+    /// Whether GTT was past its line at the last residency sample (`room_for_textures` / `texture_place`).
+    pub(crate) gtt_over: bool,
     /// The start of the view heap a placed view was last written into (`write_slot`): slot addresses of nulled slots.
     pub(crate) heap: u64,
     /// Images in GTT memory now, with their approximate bytes.
@@ -99,7 +101,12 @@ impl VulkanBackend {
             return Place::Vram;
         }
         let gtt_room = self.over_line().is_none_or(|(_, g, _)| g < 0);
+        let was_gtt_over = self.life.gtt_over;
+        self.life.gtt_over = !gtt_room;
         if gtt_room {
+            if was_gtt_over {
+                self.drain_refused_slots();
+            }
             self.life.next_in_gtt = true;
             return Place::Gtt;
         }
@@ -156,8 +163,13 @@ impl VulkanBackend {
                 go.push(id);
             }
         }
-        for id in go {
-            self.free_gone(id);
+        if !go.is_empty() {
+            for id in go {
+                self.free_gone(id);
+            }
+            if let Some(t) = Instant::now().checked_sub(Duration::from_secs(1)) {
+                self.room_at.0 = t;
+            }
         }
         self.life.gone.retain(|id, _| self.images.contains_key(id));
         self.pf("tex: source sweep (copies whose memory went)", t0);

@@ -108,18 +108,31 @@ impl VulkanBackend {
         // The card's line alone: a texture made now goes into VRAM (`texture_place`), which takes no GTT. Asking for
         // GTT's line too refused VRAM textures whenever GTT was full, and GTT holds mostly title memory (13.3 of
         // 15.4 GB in GTT with 0.5 GB of it textures), so a full GTT refused textures with the card under its line.
-        let room = self.over_line().is_none_or(|(v, _, _)| v < 0);
-        // Room again: the refused slots are forgotten in Live's slot cache and written again from
-        // title memory at the next Execute (`retry_slots`; not before: each refusal is a write,
-        // tex-r25 refused 3 million). victory-gpu sends a slot only when the title writes it
-        // (`descriptor::sent`); without the retry they stayed null (heapsync/hs4: grass, trees).
-        if room && !self.room_at.1 {
-            let refused: Vec<u64> = self.refused_slots.drain().collect();
-            self.uncache.extend_from_slice(&refused);
-            self.retry_slots.extend(refused);
+        // Refused slots are only added when both VRAM and GTT are past their lines (`Place::None`), so retry them
+        // whenever either heap returns under its line — not only when VRAM does.
+        let (room, gtt_room, drain) = room_update(
+            self.room_at.1,
+            !self.life.gtt_over,
+            self.over_line(),
+            !self.refused_slots.is_empty(),
+        );
+        if drain {
+            self.drain_refused_slots();
         }
+        self.life.gtt_over = !gtt_room;
         self.room_at = (std::time::Instant::now(), room);
         room
+    }
+
+    /// Moves slots previously refused past both VRAM and GTT lines back into `uncache` and
+    /// `retry_slots` so the next Execute writes them again from title memory.
+    pub(crate) fn drain_refused_slots(&mut self) {
+        if self.refused_slots.is_empty() {
+            return;
+        }
+        let refused: Vec<u64> = self.refused_slots.drain().collect();
+        self.uncache.extend_from_slice(&refused);
+        self.retry_slots.extend(refused);
     }
 
     /// The D3D12 path's `let_go_idle` with its keep rule (`vram_keep`), at each present, for the
@@ -342,9 +355,19 @@ pub(crate) fn gtt_budget(tm: &crate::tmem::TitleMemory) -> umem::Budget {
     g
 }
 
+/// Updates cached VRAM and GTT room flags from an `over_line` sample and reports whether
+/// `refused_slots` should be drained for retry: true whenever either heap now has room after
+/// both were over their lines (or slots remain refused while a heap has room).
+pub(crate) fn room_update(prev_vram: bool, prev_gtt: bool, over: Option<(i64, i64, u64)>, has_refused: bool) -> (bool, bool, bool) {
+    let (vram, gtt) = over.map_or((true, true), |(ov, og, _)| (ov < 0, og < 0));
+    let had_any = prev_vram || prev_gtt;
+    let has_any = vram || gtt;
+    (vram, gtt, has_any && (!had_any || has_refused))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::past_line;
+    use super::{past_line, room_update};
 
     const GB: u64 = 1 << 30;
 
@@ -369,5 +392,36 @@ mod tests {
     #[test]
     fn more_free_than_used_saturates() {
         assert_eq!(past_line(GB, 0, 2 * GB, 13 * GB), -(13 * GB as i64));
+    }
+
+    #[test]
+    fn gtt_recovery_drains_refused_slots_even_while_vram_stays_over() {
+        // VRAM stays over its line (+100 MB); GTT spikes over (+50 MB) and then recovers (-200 MB).
+        let (v, g, drain) = room_update(false, true, Some((100, 50, 16 * GB)), false);
+        assert_eq!((v, g, drain), (false, false, false));
+
+        // While both stay over, refused slots must wait.
+        let (v, g, drain) = room_update(v, g, Some((100, 10, 16 * GB)), true);
+        assert_eq!((v, g, drain), (false, false, false));
+
+        // GTT drops under its line while VRAM is still over: must drain refused slots so they can spill to GTT.
+        let (v, g, drain) = room_update(v, g, Some((100, -200, 16 * GB)), true);
+        assert_eq!((v, g, drain), (false, true, true));
+
+        // Once drained, steady state with GTT room does not re-drain.
+        let (v, g, drain) = room_update(v, g, Some((100, -200, 16 * GB)), false);
+        assert_eq!((v, g, drain), (false, true, false));
+    }
+
+    #[test]
+    fn vram_recovery_drains_refused_slots_while_gtt_stays_over() {
+        let (v, g, drain) = room_update(false, false, Some((-100, 50, 16 * GB)), true);
+        assert_eq!((v, g, drain), (true, false, true));
+    }
+
+    #[test]
+    fn unknown_budget_has_room_in_both_heaps() {
+        assert_eq!(room_update(false, false, None, true), (true, true, true));
+        assert_eq!(room_update(true, true, None, false), (true, true, false));
     }
 }
