@@ -130,43 +130,140 @@ impl ResBarrier {
     }
 }
 
+/// `D3D12_BARRIER_GROUP` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RawBarrierGroup {
+    pub kind: u32,
+    pub num_barriers: u32,
+    pub barriers_ptr: u64,
+}
+
+/// `D3D12_GLOBAL_BARRIER` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RawGlobalBarrier {
+    pub sync_before: u32,
+    pub sync_after: u32,
+    pub access_before: u32,
+    pub access_after: u32,
+}
+
+/// `D3D12_BARRIER_SUBRESOURCE_RANGE` (24 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RawBarrierSubresourceRange {
+    pub index_or_first_mip_level: u32,
+    pub num_mip_levels: u32,
+    pub first_array_slice: u32,
+    pub num_array_slices: u32,
+    pub first_plane: u32,
+    pub num_planes: u32,
+}
+
+/// `D3D12_TEXTURE_BARRIER` (64 bytes, 8-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RawTextureBarrier {
+    pub sync_before: u32,
+    pub sync_after: u32,
+    pub access_before: u32,
+    pub access_after: u32,
+    pub layout_before: u32,
+    pub layout_after: u32,
+    pub resource: u64,
+    pub subresources: RawBarrierSubresourceRange,
+    pub flags: u32,
+    pub _pad: u32,
+}
+
+/// `D3D12_BUFFER_BARRIER` (40 bytes, 8-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RawBufferBarrier {
+    pub sync_before: u32,
+    pub sync_after: u32,
+    pub access_before: u32,
+    pub access_after: u32,
+    pub resource: u64,
+    pub offset: u64,
+    pub size: u64,
+}
+
 /// One enhanced barrier (`D3D12_GLOBAL/TEXTURE/BUFFER_BARRIER`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupBarrier {
     Global { sync: [u32; 2], access: [u32; 2] },
-    Texture { resource: u64, sync: [u32; 2], access: [u32; 2], layout: [u32; 2], subresources: [u32; 6] },
+    Texture { resource: u64, sync: [u32; 2], access: [u32; 2], layout: [u32; 2], subresources: [u32; 6], flags: u32 },
     Buffer { resource: u64, sync: [u32; 2], access: [u32; 2], offset: u64, size: u64 },
 }
 
 impl GroupBarrier {
     /// Sizes by group type (global, texture, buffer).
-    pub const SIZES: [usize; 3] = [16, 64, 40];
+    pub const SIZES: [usize; 3] = [
+        std::mem::size_of::<RawGlobalBarrier>(),
+        std::mem::size_of::<RawTextureBarrier>(),
+        std::mem::size_of::<RawBufferBarrier>(),
+    ];
+
+    /// Decodes enhanced barriers of `kind` (`0` global, `1` texture, `2` buffer) from their
+    /// recorded `D3D12_*_BARRIER` byte array through `#[repr(C)]` layouts (preserving every word,
+    /// including `D3D12_TEXTURE_BARRIER::Flags`).
     pub fn parse(kind: u32, b: &[u8]) -> Vec<GroupBarrier> {
-        let Some(&size) = Self::SIZES.get(kind as usize) else { return Vec::new() };
-        let sync_access = |c: &[u8]| ([u32_at(c, 0), u32_at(c, 4)], [u32_at(c, 8), u32_at(c, 12)]);
-        b.chunks_exact(size)
-            .map(|c| {
-                let (sync, access) = sync_access(c);
-                match kind {
-                    0 => GroupBarrier::Global { sync, access },
-                    1 => GroupBarrier::Texture {
-                        resource: u64_at(c, 24),
-                        sync,
-                        access,
-                        layout: [u32_at(c, 16), u32_at(c, 20)],
-                        subresources: [
-                            u32_at(c, 32),
-                            u32_at(c, 36),
-                            u32_at(c, 40),
-                            u32_at(c, 44),
-                            u32_at(c, 48),
-                            u32_at(c, 52),
-                        ],
-                    },
-                    _ => GroupBarrier::Buffer { resource: u64_at(c, 16), sync, access, offset: u64_at(c, 24), size: u64_at(c, 32) },
-                }
-            })
-            .collect()
+        match kind {
+            0 => b
+                .chunks_exact(std::mem::size_of::<RawGlobalBarrier>())
+                .map(|c| {
+                    // SAFETY: `c` is exactly `size_of::<RawGlobalBarrier>()` bytes and every field is `u32`.
+                    let r = unsafe { std::ptr::read_unaligned(c.as_ptr().cast::<RawGlobalBarrier>()) };
+                    GroupBarrier::Global { sync: [r.sync_before, r.sync_after], access: [r.access_before, r.access_after] }
+                })
+                .collect(),
+            1 => b
+                .chunks_exact(std::mem::size_of::<RawTextureBarrier>())
+                .map(|c| {
+                    // SAFETY: `c` is exactly `size_of::<RawTextureBarrier>()` bytes and every field is an integer.
+                    let r = unsafe { std::ptr::read_unaligned(c.as_ptr().cast::<RawTextureBarrier>()) };
+                    let s = r.subresources;
+                    GroupBarrier::Texture {
+                        resource: r.resource,
+                        sync: [r.sync_before, r.sync_after],
+                        access: [r.access_before, r.access_after],
+                        layout: [r.layout_before, r.layout_after],
+                        subresources: [s.index_or_first_mip_level, s.num_mip_levels, s.first_array_slice, s.num_array_slices, s.first_plane, s.num_planes],
+                        flags: r.flags,
+                    }
+                })
+                .collect(),
+            2 => b
+                .chunks_exact(std::mem::size_of::<RawBufferBarrier>())
+                .map(|c| {
+                    // SAFETY: `c` is exactly `size_of::<RawBufferBarrier>()` bytes and every field is an integer.
+                    let r = unsafe { std::ptr::read_unaligned(c.as_ptr().cast::<RawBufferBarrier>()) };
+                    GroupBarrier::Buffer {
+                        resource: r.resource,
+                        sync: [r.sync_before, r.sync_after],
+                        access: [r.access_before, r.access_after],
+                        offset: r.offset,
+                        size: r.size,
+                    }
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl RawBarrierGroup {
+    pub const SIZE: usize = std::mem::size_of::<Self>();
+
+    /// Decodes a `D3D12_BARRIER_GROUP` header from the first `Self::SIZE` bytes of `b`.
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        if b.len() < Self::SIZE {
+            return None;
+        }
+        // SAFETY: `b.len() >= size_of::<Self>()` and every field is an integer.
+        Some(unsafe { std::ptr::read_unaligned(b.as_ptr().cast::<Self>()) })
     }
 }
 
@@ -352,10 +449,87 @@ mod layout {
         );
         let t = offset_of!(ResourceBarrier, union);
         assert_eq!((size_of::<ResourceBarrier>(), t, t + offset_of!(TransitionBarrier, subresource), t + offset_of!(TransitionBarrier, before), t + offset_of!(TransitionBarrier, after)), (super::ResBarrier::SIZE, 8, 16, 20, 24));
-        assert_eq!((size_of::<TextureBarrier>(), offset_of!(TextureBarrier, layout), offset_of!(TextureBarrier, resource), offset_of!(TextureBarrier, subresources)), (super::GroupBarrier::SIZES[1], 16, 24, 32));
+        assert_eq!((size_of::<TextureBarrier>(), offset_of!(TextureBarrier, layout), offset_of!(TextureBarrier, resource), offset_of!(TextureBarrier, subresources), offset_of!(TextureBarrier, flags)), (super::GroupBarrier::SIZES[1], 16, 24, 32, 56));
         assert_eq!((size_of::<BufferBarrier>(), offset_of!(BufferBarrier, resource), offset_of!(BufferBarrier, offset), offset_of!(BufferBarrier, size)), (super::GroupBarrier::SIZES[2], 16, 24, 32));
+        assert_eq!(super::GroupBarrier::SIZES, [16, 64, 40]);
+        assert_eq!(
+            (
+                size_of::<super::RawBarrierGroup>(),
+                offset_of!(super::RawBarrierGroup, kind),
+                offset_of!(super::RawBarrierGroup, num_barriers),
+                offset_of!(super::RawBarrierGroup, barriers_ptr),
+            ),
+            (16, 0, 4, 8)
+        );
+        assert_eq!(
+            (
+                offset_of!(super::RawTextureBarrier, layout_before),
+                offset_of!(super::RawTextureBarrier, resource),
+                offset_of!(super::RawTextureBarrier, subresources),
+                offset_of!(super::RawTextureBarrier, flags),
+            ),
+            (16, 24, 32, 56)
+        );
         let u = offset_of!(CopyLocation, union);
         assert_eq!((offset_of!(CopyLocation, kind), u, u + offset_of!(PlacedFootprint, footprint), u + 8 + offset_of!(Footprint, row_pitch)), (8, 16, 24, 40));
         assert_eq!(size_of::<Viewport>(), super::Viewport::SIZE);
+    }
+
+    #[test]
+    fn group_barriers_decode_all_fields_including_texture_flags() {
+        let g = super::RawGlobalBarrier { sync_before: 0x1, sync_after: 0x2, access_before: 0x4, access_after: 0x8 };
+        // SAFETY: `g` is `#[repr(C)]` plain integers.
+        let gb = unsafe { std::slice::from_raw_parts((&g as *const super::RawGlobalBarrier).cast::<u8>(), size_of::<super::RawGlobalBarrier>()) };
+        assert_eq!(super::GroupBarrier::parse(0, gb), vec![super::GroupBarrier::Global { sync: [0x1, 0x2], access: [0x4, 0x8] }]);
+
+        let t = super::RawTextureBarrier {
+            sync_before: 0x10,
+            sync_after: 0x20,
+            access_before: 0x40,
+            access_after: 0x80,
+            layout_before: 0xFFFF_FFFF, // D3D12_BARRIER_LAYOUT_UNDEFINED
+            layout_after: 5,            // D3D12_BARRIER_LAYOUT_RENDER_TARGET
+            resource: 0x1234_5678_9ABC_DEF0,
+            subresources: super::RawBarrierSubresourceRange {
+                index_or_first_mip_level: 1,
+                num_mip_levels: 4,
+                first_array_slice: 2,
+                num_array_slices: 6,
+                first_plane: 0,
+                num_planes: 2,
+            },
+            flags: 1, // D3D12_TEXTURE_BARRIER_FLAG_DISCARD
+            _pad: 0,
+        };
+        // SAFETY: `t` is `#[repr(C)]` plain integers.
+        let tb = unsafe { std::slice::from_raw_parts((&t as *const super::RawTextureBarrier).cast::<u8>(), size_of::<super::RawTextureBarrier>()) };
+        assert_eq!(
+            super::GroupBarrier::parse(1, tb),
+            vec![super::GroupBarrier::Texture {
+                resource: 0x1234_5678_9ABC_DEF0,
+                sync: [0x10, 0x20],
+                access: [0x40, 0x80],
+                layout: [0xFFFF_FFFF, 5],
+                subresources: [1, 4, 2, 6, 0, 2],
+                flags: 1,
+            }]
+        );
+
+        let b = super::RawBufferBarrier { sync_before: 1, sync_after: 2, access_before: 3, access_after: 4, resource: 0xDEAD_BEEF, offset: 0x1000, size: 0x4000 };
+        // SAFETY: `b` is `#[repr(C)]` plain integers.
+        let bb = unsafe { std::slice::from_raw_parts((&b as *const super::RawBufferBarrier).cast::<u8>(), size_of::<super::RawBufferBarrier>()) };
+        assert_eq!(
+            super::GroupBarrier::parse(2, bb),
+            vec![super::GroupBarrier::Buffer { resource: 0xDEAD_BEEF, sync: [1, 2], access: [3, 4], offset: 0x1000, size: 0x4000 }]
+        );
+
+        assert!(super::GroupBarrier::parse(3, tb).is_empty());
+        assert!(super::GroupBarrier::parse(1, &tb[..63]).is_empty());
+
+        let hdr = super::RawBarrierGroup { kind: 1, num_barriers: 3, barriers_ptr: 0x7FFF_0000 };
+        // SAFETY: `hdr` is `#[repr(C)]` plain integers.
+        let hb = unsafe { std::slice::from_raw_parts((&hdr as *const super::RawBarrierGroup).cast::<u8>(), size_of::<super::RawBarrierGroup>()) };
+        let parsed = super::RawBarrierGroup::parse(hb).unwrap();
+        assert_eq!((parsed.kind, parsed.num_barriers, parsed.barriers_ptr), (1, 3, 0x7FFF_0000));
     }
 }

@@ -325,12 +325,11 @@ pub fn decode_call<'a>(entry: u16, this: u64, args: &'a [u8]) -> Result<CallRec<
         BarrierGroupsFull => {
             let count = a.u32();
             let groups = a.bytes().unwrap_or(&[]);
-            let n = (groups.len() / 16).min(count as usize);
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let kind = u32_at(groups, i * 16);
-                let barriers = a.bytes().map(|b| GroupBarrier::parse(kind, b)).unwrap_or_default();
-                out.push(BarrierGroup { kind, barriers });
+            let mut out = Vec::with_capacity((groups.len() / RawBarrierGroup::SIZE).min(count as usize));
+            for chunk in groups.chunks_exact(RawBarrierGroup::SIZE).take(count as usize) {
+                let Some(hdr) = RawBarrierGroup::parse(chunk) else { break };
+                let barriers = a.bytes().map(|b| GroupBarrier::parse(hdr.kind, b)).unwrap_or_default();
+                out.push(BarrierGroup { kind: hdr.kind, barriers });
             }
             Call::BarrierGroupsFull { groups: out }
         }
