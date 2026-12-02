@@ -6,6 +6,69 @@ use crate::{fmt, ResourceDesc, VulkanBackend, GPU_FILLED};
 use frame::backend::Backend;
 use ash::vk;
 
+/// Bijective interner for filler-stripped placed-texture resource descriptions (`[u32; 14]`),
+/// shrinking `placed_ids` keys from 64-byte `(u64, [u32; 14])` SipHash entries to 12-byte
+/// `(u64, u32)` `FxMap` entries while caching `shape_index -> desc_id` in O(1).
+///
+/// Every distinct filler-stripped `[u32; 14]` receives a unique monotonic `u32` ID (never a lossy
+/// hash), so two distinct `(address, desc)` textures can never collide.
+#[derive(Default)]
+pub(crate) struct PlacedIdTable {
+    desc_ids: crate::fx::FxMap<[u32; 14], u32>,
+    shape_to_desc: Vec<Option<u32>>,
+    ids: crate::fx::FxMap<(u64, u32), u64>,
+    next: u64,
+}
+
+impl PlacedIdTable {
+    #[inline]
+    fn desc_id(&mut self, key_words: &[u32; 14], shape_index: Option<u32>) -> u32 {
+        if let Some(s) = shape_index {
+            let idx = s as usize;
+            if let Some(Some(id)) = self.shape_to_desc.get(idx).copied() {
+                return id;
+            }
+            let id = self.intern(key_words);
+            if self.shape_to_desc.len() <= idx {
+                self.shape_to_desc.resize(idx + 1, None);
+            }
+            self.shape_to_desc[idx] = Some(id);
+            return id;
+        }
+        self.intern(key_words)
+    }
+
+    fn intern(&mut self, key_words: &[u32; 14]) -> u32 {
+        if let Some(&id) = self.desc_ids.get(key_words) {
+            return id;
+        }
+        let id = u32::try_from(self.desc_ids.len()).expect("distinct placed-texture descriptions fit in u32");
+        self.desc_ids.insert(*key_words, id);
+        id
+    }
+
+    /// Returns the synthetic placed-texture resource ID (`0x8000_0000_0000_0000 | n`) for
+    /// `(address, key_words)`, allocating a fresh monotonic ID if not yet present.
+    #[inline]
+    pub(crate) fn get_or_insert(&mut self, address: u64, key_words: &[u32; 14], shape_index: Option<u32>) -> u64 {
+        let did = self.desc_id(key_words, shape_index);
+        if let Some(&id) = self.ids.get(&(address, did)) {
+            return id;
+        }
+        let id = 0x8000_0000_0000_0000u64 | self.next;
+        self.next += 1;
+        self.ids.insert((address, did), id);
+        id
+    }
+
+    /// Removes a superseded placed texture's entry while keeping its description's canonical ID.
+    pub(crate) fn remove(&mut self, address: u64, key_words: &[u32; 14]) {
+        if let Some(&did) = self.desc_ids.get(key_words) {
+            self.ids.remove(&(address, did));
+        }
+    }
+}
+
 /// The first bytes of a placed texture that are its own (victory-gpu `HEAD`).
 const HEAD: u64 = 4096;
 
@@ -87,7 +150,7 @@ impl VulkanBackend {
                 self.superseded.push(heap + u64::from(s) * 32);
             }
             if let Some(key) = self.placed_keys.remove(&old) {
-                self.placed_ids.remove(&key);
+                self.placed_ids.remove(key.0, &key.1);
                 self.placed_at.remove(&(key.0, old));
             }
             self.destroy_object(old);
@@ -258,5 +321,55 @@ mod tests {
         let big = 0xb_86bf_8000u64;
         assert!(heads_meet(big, big + 0x2c000, big + 0x800, big + 0x800 + 0x2c000));
         assert!(!heads_meet(big, big + 0x2c000, big + 0x2800, big + 0x2800 + 0x2c000));
+    }
+
+    /// Proves that `PlacedIdTable`'s 12-byte `(address, desc_id)` key is lossless and injective:
+    /// filler words `[1]` and `[13]` normalize to the same texture, while any difference in address
+    /// or any non-filler description word/bit produces a distinct texture ID.
+    #[test]
+    fn placed_id_table_never_aliases_distinct_textures() {
+        use frame::views::PlacedShape;
+        use std::collections::HashSet;
+
+        let mut table = super::PlacedIdTable::default();
+        let base_raw: [u32; 14] = [3, 0xdead_beef, 0x10000, 0, 1024, 0, 1024, (5 << 16) | 1, 87, 1, 0, 2, 0, 0xcafe_babe];
+        let base_stripped = PlacedShape::strip_filler(base_raw);
+
+        // Same texture with different filler words [1] and [13] resolves to the same ID across
+        // both the shape-indexed fast path and the unindexed table-entry path.
+        let alt_filler = PlacedShape::strip_filler([3, 0x1234_5678, 0x10000, 0, 1024, 0, 1024, (5 << 16) | 1, 87, 1, 0, 2, 0, 0x9abc_def0]);
+        let id0 = table.get_or_insert(0x1000_0000, &base_stripped, Some(0));
+        assert_eq!(table.get_or_insert(0x1000_0000, &alt_filler, Some(1)), id0);
+        assert_eq!(table.get_or_insert(0x1000_0000, &base_stripped, None), id0);
+
+        let mut seen = HashSet::new();
+        seen.insert(id0);
+
+        // Distinct addresses with the exact same description must never collide.
+        for step in 1..=64u64 {
+            let id = table.get_or_insert(0x1000_0000 + step * 256, &base_stripped, Some(0));
+            assert!(seen.insert(id), "address collision at step {step}");
+        }
+
+        // Flipping every single bit of every non-filler word ([0], [2..=12]) at the same address
+        // must produce a strictly unique ID (12 * 32 = 384 distinct textures).
+        let mut shape_i = 2u32;
+        for word in [0usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+            for bit in 0..32u32 {
+                let mut mutated = base_stripped;
+                mutated[word] ^= 1u32 << bit;
+                let id = table.get_or_insert(0x1000_0000, &mutated, Some(shape_i));
+                assert!(seen.insert(id), "description collision at word {word} bit {bit}");
+                assert_eq!(table.get_or_insert(0x1000_0000, &mutated, None), id);
+                shape_i += 1;
+            }
+        }
+
+        // Removing one superseded texture leaves all neighbours intact and issues a fresh ID next time.
+        table.remove(0x1000_0000, &base_stripped);
+        let id_after_remove = table.get_or_insert(0x1000_0000, &base_stripped, Some(0));
+        assert_ne!(id_after_remove, id0);
+        assert!(seen.insert(id_after_remove));
+        assert_eq!(table.get_or_insert(0x1000_0000 + 256, &base_stripped, Some(0)), table.get_or_insert(0x1000_0000 + 256, &base_stripped, None));
     }
 }

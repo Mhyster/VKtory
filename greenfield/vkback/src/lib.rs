@@ -330,8 +330,7 @@ pub struct VulkanBackend {
     // state
     pub tm: Option<tmem::TitleMemory>,
     tex: Option<TexProvider>,
-    placed_ids: HashMap<(u64, [u32; 14]), u64>,
-    placed_next: u64,
+    placed_ids: placed::PlacedIdTable,
     /// Live: textures the GPU writes, by the address of their memory (`alias_at`).
     targets: targets::Targets,
     /// The keys of `attach_cache` by image, for `destroy_object`. `destroy_object` scanned every attachment
@@ -351,7 +350,7 @@ pub struct VulkanBackend {
     shown: (Vec<u64>, HashMap<u64, u32>),
     /// Images retired while slots still show them, kept until the last of those is written (`retire_image`).
     kept_shown: HashMap<u64, (Vec<vk::ImageView>, Img)>,
-    placed_keys: HashMap<u64, (u64, [u32; 14])>,
+    placed_keys: crate::fx::FxMap<u64, (u64, [u32; 14])>,
     /// By slot index (0: none). Dense: every descriptor write clears its slot's entry.
     slot_img: Vec<u64>,
     /// Live, the D3D12 path's budget and idle sweep (resource.rs `room`, `let_go_idle`): textures
@@ -755,15 +754,14 @@ impl VulkanBackend {
                 primary_view_heap: (0, 0),
                 tm,
                 tex: None,
-                placed_ids: HashMap::new(),
-                placed_next: 0,
+                placed_ids: placed::PlacedIdTable::default(),
                 targets: Default::default(),
                 attach_of: HashMap::new(),
                 placed_at: BTreeMap::new(),
                 held_from: HashMap::new(),
                 shown: Default::default(),
                 kept_shown: HashMap::new(),
-                placed_keys: HashMap::new(),
+                placed_keys: Default::default(),
                 slot_img: Vec::new(),
                 lazy: HashMap::new(),
                 naming: HashMap::new(),

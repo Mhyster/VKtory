@@ -314,27 +314,28 @@ impl VulkanBackend {
         let (srv, resource, desc) = match view {
             ViewRef::Shader { resource, desc } => (true, resource, desc),
             ViewRef::Unordered { resource, desc, .. } => (false, resource, desc),
-            ViewRef::Placed { unordered, address, resource: r, desc: d, .. } => {
+            ViewRef::Placed { unordered, address, resource: r, desc: d, meta, .. } => {
                 self.life.heap = addr - u64::from(index) * 32;
                 // Without the filler of the layout (words 1 and 13: what the title's stack held),
                 // as victory-gpu's `without_filler`: two views of one texture that differ only
-                // there are one texture.
-                let mut key_words = *r;
-                key_words[1] = 0;
-                key_words[13] = 0;
-                let r = &key_words;
-                // (A counter, not the map's length: superseded keys leave the map.)
-                let next = 0x8000_0000_0000_0000u64 | self.placed_next;
-                let id = *self.placed_ids.entry((address, *r)).or_insert(next);
-                if id == next {
-                    self.placed_next += 1;
-                }
+                // there are one texture. Pre-decoded once per `ViewShape` when `meta` is present.
+                let fallback_words;
+                let (r, shape_index, first, filled) = match meta {
+                    Some(m) => (&m.key_words, Some(m.shape_index), m.first_mip, m.filled),
+                    None => {
+                        fallback_words = frame::views::PlacedShape::strip_filler(*r);
+                        let first = if !unordered && d[1] == 4 { d[4].min(15) } else { 0 };
+                        let filled = ResourceDesc::flags_of_words(&fallback_words) & 7 == 0;
+                        (&fallback_words, None, first, filled)
+                    }
+                };
+                let id = self.placed_ids.get_or_insert(address, r, shape_index);
                 // A view placed over a texture the GPU writes (an R9G9B9E5 view of an R32_UINT
                 // texture compute writes: the sky, the light probes) shows that texture, through
                 // a view of the other format, as victory-gpu's `alias_of` does; a texture filled
                 // from title memory, which nothing writes, read black.
                 let alias = if self.targets.at(address).is_some() {
-                    let rd = ResourceDesc::from_words(r);
+                    let rd = meta.map_or_else(|| ResourceDesc::from_words(r), |m| m.resource_desc);
                     self.alias_at(address, &rd)
                 } else {
                     None
@@ -351,12 +352,10 @@ impl VulkanBackend {
                 if alias.is_none() {
                     // The level the view starts at, as victory-gpu's `resource::first_mip`
                     // (resource.rs): shader views of 2D textures (dimension 4) only.
-                    let first = if !unordered && d[1] == 4 { d[4].min(15) } else { 0 };
-                    let filled = ResourceDesc::flags_of_words(r) & 7 == 0;
                     self.hold_lower(id, first, filled, addr - u64::from(index) * 32, index);
                 }
                 if alias.is_none() && !self.images.contains_key(&id) {
-                    let rd = ResourceDesc::from_words(r);
+                    let rd = meta.map_or_else(|| ResourceDesc::from_words(r), |m| m.resource_desc);
                     // A copy let go because its source went (srclife.rs), whose memory is not back: null, tried again.
                     if self.lazy_source_gone(id) {
                         self.write_null_slot(index);

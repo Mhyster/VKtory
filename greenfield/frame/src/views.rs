@@ -57,6 +57,7 @@ impl View {
                 resource,
                 desc: desc[..10].try_into().expect("16-word placed desc"),
                 tail: desc[12..].try_into().expect("16-word placed desc"),
+                meta: None,
             },
         }
     }
@@ -70,8 +71,58 @@ impl View {
     }
 }
 
-/// Borrowed counterpart of [`View`] returned by [`ViewTable::resolve_ref`] without cloning.
+/// Pre-decoded metadata for a placed [`Shape`], computed once when a shape arrives (`Call::ViewShape`
+/// or `ViewTable::parse`) so hot placed-texture slot writes avoid stripping filler words and
+/// re-decoding `ResourceDesc` on every miss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacedShape {
+    /// True for shapes populated by `ViewShape` / `parse`; false for unfilled gap entries.
+    pub valid: bool,
+    /// Shape number in [`ViewTable::shapes`].
+    pub shape_index: u32,
+    /// Resource description words with stack-filler words `[1]` and `[13]` zeroed (`without_filler`).
+    pub key_words: [u32; 14],
+    /// Pre-decoded `D3D12_RESOURCE_DESC` from `key_words`.
+    pub resource_desc: crate::d3d::ResourceDesc,
+    /// First mip level (`victory-gpu` `resource::first_mip`: shader views of 2D textures only).
+    pub first_mip: u32,
+    /// Whether this placed texture is filled from title memory (`flags & 7 == 0`).
+    pub filled: bool,
+}
+
+impl Default for PlacedShape {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            shape_index: 0,
+            key_words: [0; 14],
+            resource_desc: crate::d3d::ResourceDesc::from_words(&[0; 14]),
+            first_mip: 0,
+            filled: true,
+        }
+    }
+}
+
+impl PlacedShape {
+    /// Strips layout filler words (`[1]` and `[13]`) matching `victory-gpu`'s `without_filler`.
+    #[inline]
+    pub const fn strip_filler(mut words: [u32; 14]) -> [u32; 14] {
+        words[1] = 0;
+        words[13] = 0;
+        words
+    }
+
+    pub fn from_shape(shape_index: u32, &(unordered, resource, rest): &Shape) -> Self {
+        let key_words = Self::strip_filler(resource);
+        let resource_desc = crate::d3d::ResourceDesc::from_words(&key_words);
+        let first_mip = if !unordered && rest[1] == 4 { rest[4].min(15) } else { 0 };
+        let filled = resource_desc.flags & 7 == 0;
+        Self { valid: true, shape_index, key_words, resource_desc, first_mip, filled }
+    }
+}
+
+/// Borrowed counterpart of [`View`] returned by [`ViewTable::resolve_ref`] without cloning.
+#[derive(Clone, Copy, Debug, Eq)]
 pub enum ViewRef<'a> {
     Constant { address: u64, size: u32 },
     Shader { resource: u64, desc: Option<&'a [u32; 10]> },
@@ -84,7 +135,26 @@ pub enum ViewRef<'a> {
         resource: &'a [u32; 14],
         desc: &'a [u32; 10],
         tail: &'a [u32; 4],
+        /// Pre-decoded metadata when resolved from `ViewTable::shapes`; `None` for table entries.
+        meta: Option<&'a PlacedShape>,
     },
+}
+
+impl PartialEq for ViewRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Constant { address: a1, size: s1 }, Self::Constant { address: a2, size: s2 }) => a1 == a2 && s1 == s2,
+            (Self::Shader { resource: r1, desc: d1 }, Self::Shader { resource: r2, desc: d2 }) => r1 == r2 && d1 == d2,
+            (Self::Unordered { resource: r1, counter: c1, desc: d1 }, Self::Unordered { resource: r2, counter: c2, desc: d2 }) => r1 == r2 && c1 == c2 && d1 == d2,
+            (Self::Sampler(a), Self::Sampler(b)) => a == b,
+            (Self::ConsoleSampler(a), Self::ConsoleSampler(b)) => a == b,
+            (
+                Self::Placed { unordered: u1, address: a1, resource: r1, desc: d1, tail: t1, .. },
+                Self::Placed { unordered: u2, address: a2, resource: r2, desc: d2, tail: t2, .. },
+            ) => u1 == u2 && a1 == a2 && r1 == r2 && d1 == d2 && t1 == t2,
+            _ => false,
+        }
+    }
 }
 
 impl ViewRef<'_> {
@@ -107,7 +177,7 @@ impl ViewRef<'_> {
             }
             ViewRef::Sampler(w) => View::Sampler(*w),
             ViewRef::ConsoleSampler(w) => View::ConsoleSampler(*w),
-            ViewRef::Placed { unordered, address, resource, desc, tail } => {
+            ViewRef::Placed { unordered, address, resource, desc, tail, .. } => {
                 let mut full = [0u32; 16];
                 full[..10].copy_from_slice(desc);
                 (full[10], full[11]) = (address as u32, (address >> 32) as u32);
@@ -125,6 +195,7 @@ pub struct ViewTable {
     pub entries: Vec<(View, u32)>,
     pub free: Vec<u32>,
     pub shapes: Vec<Shape>,
+    shape_meta: Vec<PlacedShape>,
 }
 
 struct Cur<'a>(&'a [u8]);
@@ -169,8 +240,10 @@ impl ViewTable {
             t.free.push(d.u32()?);
         }
         let shapes = d.u32()?;
-        for _ in 0..shapes {
-            t.shapes.push(Self::shape(d)?);
+        for n in 0..shapes {
+            let s = Self::shape(d)?;
+            t.shape_meta.push(PlacedShape::from_shape(n, &s));
+            t.shapes.push(s);
         }
         d.0.is_empty().then_some(t)
     }
@@ -231,7 +304,9 @@ impl ViewTable {
                 let n = number as usize;
                 if self.shapes.len() <= n {
                     self.shapes.resize(n + 1, (false, [0; 14], [0; 14]));
+                    self.shape_meta.resize(n + 1, PlacedShape::default());
                 }
+                self.shape_meta[n] = PlacedShape::from_shape(number, &shape);
                 self.shapes[n] = shape;
                 true
             }
@@ -271,7 +346,8 @@ impl ViewTable {
             PLACED => {
                 let payload = u64::from(generation & GENERATIONS) << 32 | u64::from(i);
                 let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-                match self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize) {
+                let shape_i = (payload >> PLACED_ADDRESS_BITS) as usize;
+                match self.shapes.get(shape_i) {
                     None => ResolvedRef::BadShape,
                     Some((unordered, resource, rest)) => ResolvedRef::View(ViewRef::Placed {
                         unordered: *unordered,
@@ -279,6 +355,7 @@ impl ViewTable {
                         resource,
                         desc: rest[..10].try_into().expect("14-word shape desc"),
                         tail: rest[10..].try_into().expect("14-word shape desc"),
+                        meta: self.shape_meta.get(shape_i).filter(|m| m.valid),
                     }),
                 }
             }
@@ -466,5 +543,41 @@ mod tests {
         assert_eq!(View::Constant { address: 0x100, size: 64 }.resources(), [0, 0]);
         assert_eq!(View::Shader { resource: 0x1234, desc: None }.resources(), [0x1234, 0]);
         assert_eq!(View::Unordered { resource: 0xaaaa, counter: 0xbbbb, desc: None }.resources(), [0xaaaa, 0xbbbb]);
+    }
+
+    #[test]
+    fn placed_shape_predecodes_filler_desc_mip_and_gap_validity() {
+        let mut t = ViewTable::default();
+        let res_words: [u32; 14] = [3, 0xdead_beef, 0x10000, 0, 1920, 0, 1080, (5 << 16) | 1, 87, 1, 0, 2, 0, 0xcafe_babe];
+        let mut desc_words = [0u32; 14];
+        desc_words[1] = 4; // 2D SRV
+        desc_words[4] = 3; // first mip = 3
+        let mut shape = vec![0u8]; // unordered = false (SRV)
+        res_words.iter().chain(desc_words.iter()).for_each(|w| shape.extend_from_slice(&w.to_le_bytes()));
+        // Insert at shape 2 leaving 0 and 1 as unfilled gaps.
+        assert!(t.apply(&Call::ViewShape { number: 2, shape: Some(&shape) }));
+
+        let addr = 0x2000_0000u64;
+        let mk_slot = |shape_no: u64| {
+            let payload = addr | (shape_no << PLACED_ADDRESS_BITS);
+            [VIEW_TAG, payload as u32, (PLACED << KIND_SHIFT) | (payload >> 32) as u32]
+        };
+        // Gap shape 0 must NOT carry valid pre-decoded metadata.
+        match t.resolve_ref(mk_slot(0)) {
+            ResolvedRef::View(ViewRef::Placed { meta, .. }) => assert!(meta.is_none()),
+            other => panic!("{other:?}"),
+        }
+        // Shape 2 carries exact pre-decoded metadata.
+        match t.resolve_ref(mk_slot(2)) {
+            ResolvedRef::View(ViewRef::Placed { meta: Some(m), .. }) => {
+                assert!(m.valid && m.shape_index == 2);
+                assert_eq!(m.key_words[1], 0);
+                assert_eq!(m.key_words[13], 0);
+                assert_eq!(m.resource_desc, crate::d3d::ResourceDesc::from_words(&m.key_words));
+                assert_eq!(m.first_mip, 3);
+                assert!(m.filled);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
