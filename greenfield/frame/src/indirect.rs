@@ -25,6 +25,17 @@ pub enum IndirectKind {
 }
 
 impl IndirectKind {
+    /// Byte size of one indirect argument record from the `repr(C)` D3D12 structs (`frame::d3d`).
+    pub const fn arg_bytes(self) -> u64 {
+        match self {
+            IndirectKind::Draw => std::mem::size_of::<crate::d3d::DrawArguments>() as u64,
+            IndirectKind::DrawIndexed => std::mem::size_of::<crate::d3d::DrawIndexedArguments>() as u64,
+            _ => std::mem::size_of::<crate::d3d::DispatchArguments>() as u64,
+        }
+    }
+}
+
+impl IndirectKind {
     pub fn from_type(t: u32) -> IndirectKind {
         match t {
             0 => IndirectKind::Draw,

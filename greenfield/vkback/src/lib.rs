@@ -214,6 +214,7 @@ struct Pipe {
     layout: vk::PipelineLayout,
     set2_layout: vk::DescriptorSetLayout,
     samplers: Vec<vk::Sampler>,
+    draw_gfx: pipestate::DrawGfx,
 }
 
 /// A pipeline the workers are making: what goes with it once it is there.
@@ -225,6 +226,7 @@ struct PartPipe {
     layout: vk::PipelineLayout,
     set2_layout: vk::DescriptorSetLayout,
     samplers: Vec<vk::Sampler>,
+    draw_gfx: pipestate::DrawGfx,
 }
 
 /// A write the GPU must see in command order (descriptor memory, stride table).
@@ -1204,7 +1206,7 @@ impl VulkanBackend {
         let mut p = self.prof.borrow_mut();
         // Few labels (about 80): a linear scan by address beats hashing the text; a hit moves one
         // place forward, so the per-op labels end up first.
-        match p.iter().position(|e| std::ptr::eq(e.k, k)) {
+        match p.iter().position(|e| e.k.as_ptr() == k.as_ptr()) {
             Some(i) => {
                 let e = &mut p[i];
                 e.t += d;
@@ -2340,7 +2342,7 @@ impl VulkanBackend {
             }
             pipejob::Gfx { g, vbinds, vattrs }
         });
-        let part = PartPipe { vb_slots: std::mem::take(&mut self.last_vb_slots), vb_floats: std::mem::take(&mut self.last_vb_floats), rect_gs: rect_gs.is_some(), trs, layout, set2_layout, samplers };
+        let part = PartPipe { vb_slots: std::mem::take(&mut self.last_vb_slots), vb_floats: std::mem::take(&mut self.last_vb_floats), rect_gs: rect_gs.is_some(), trs, layout, set2_layout, samplers, draw_gfx: pipestate::DrawGfx::from_state(info.graphics.as_deref()) };
         self.making_n += 1;
         let job = pipejob::Job { id, n: self.making_n, stages, layout, gfx };
         if self.live {
@@ -2371,11 +2373,11 @@ impl VulkanBackend {
     fn pipe_made(&mut self, id: u64, r: Result<vk::Pipeline, String>, part: PartPipe) -> Result<(), pipewait::NotMade> {
         match r {
             Ok(pipeline) => {
-                let PartPipe { vb_slots, vb_floats, rect_gs, mut trs, layout, set2_layout, samplers } = part;
+                let PartPipe { vb_slots, vb_floats, rect_gs, mut trs, layout, set2_layout, samplers, draw_gfx } = part;
                 for t in &mut trs {
                     t.spirv = Vec::new();
                 }
-                self.built.insert(id, Pipe { pipeline, vb_slots, vb_floats, rect_gs, trs: std::sync::Arc::new(trs), layout, set2_layout, samplers });
+                self.built.insert(id, Pipe { pipeline, vb_slots, vb_floats, rect_gs, trs: std::sync::Arc::new(trs), layout, set2_layout, samplers, draw_gfx });
                 Ok(())
             }
             Err(e) => {
@@ -2649,16 +2651,15 @@ impl VulkanBackend {
             return;
         }
         self.census_draw();
-        let trs = self.built[&id].trs.clone();
-        let (pipeline, layout) = (self.built[&id].pipeline, self.built[&id].layout);
+        let p = &self.built[&id];
+        let (trs, pipeline, layout, rect_gs, vb_slots, vb_floats, draw_gfx) = (p.trs.clone(), p.pipeline, p.layout, p.rect_gs, p.vb_slots, p.vb_floats, p.draw_gfx);
         // Rectangles (topology 17) without the geometry stage that completes them (`rect_stage`):
         // as victory-gpu's `draw` without one. Direct ones are expanded below; indexed ones are not
         // drawn (draw.rs `draw_indexed`: "indexed rectangles not drawn"); indirect ones are drawn as
         // their first triangle when the pipeline has no per-vertex inputs, else not at all
         // (draw.rs `indirect`, `made_rects`).
-        let rect_gs = self.built[&id].rect_gs;
         if self.rec.topology == 17 && !rect_gs && !call_kind_mesh {
-            let inputs = !self.built[&id].vb_slots.is_empty();
+            let inputs = !vb_slots.is_empty();
             match call {
                 DrawCall::Indexed { .. } => {
                     self.fail("indexed rectangles not drawn (no geometry stage)", || format!("pipeline {id:#x}"));
@@ -2737,7 +2738,7 @@ impl VulkanBackend {
         if self.rec.topology == 17 && !rect_gs
             && let DrawCall::Draw { vertex_count, start_vertex, .. } = call
         {
-            let (slots, floats) = (self.built[&id].vb_slots, self.built[&id].vb_floats);
+            let (slots, floats) = (vb_slots, vb_floats);
             let n = (vertex_count / 3).min(64);
             if vertex_count / 3 > 64 {
                 // Our expansion's cap, not the console's: the rectangles past 64 are not drawn (rule 32).
@@ -2809,10 +2810,9 @@ impl VulkanBackend {
             let bytes = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
             self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, bytes);
             self.pstate.pipeline = id;
-            self.rec.list_state.record(&self.vk, cb, self.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, &vp, &sc, &mut self.pstate);
+            self.rec.list_state.record(&self.vk, cb, draw_gfx, topo, call_kind_mesh, &vp, &sc, &mut self.pstate);
             // Before the vertex binds: a pipeline without dynamic strides in between took them (a mesh
             // draw binds no vertex buffers and counts as one).
-            let vb_slots = self.built[&id].vb_slots;
             self.rec.list_state.set.pipeline(!call_kind_mesh && pipejob::strides_dynamic(vb_slots.len()));
             if !call_kind_mesh {
                 for s in vb_slots.iter() {
@@ -3514,7 +3514,7 @@ impl Backend for VulkanBackend {
 
     fn execute_indirect(&mut self, sig: Id, max: u32, args: Id, args_offset: u64, count: Id, count_offset: u64) {
         let Some(cb) = self.cb else { return };
-        let cb = self.pre_op(cb, INDIRECT_CLASS);
+        let cb = self.pre_op_indirect(cb);
         let Some(&kind) = self.signatures.get(&sig) else {
             self.fail("ExecuteIndirect with an unknown signature", || format!("{sig:#x}"));
             return;
@@ -3538,12 +3538,8 @@ impl Backend for VulkanBackend {
             self.fail("indirect arguments in an unknown buffer", || format!("{args:#x}"));
             return;
         };
-        // The record's own size (D3D12_DRAW_ARGUMENTS 16 B, DRAW_INDEXED 20 B, DISPATCH 12 B).
-        let need = match kind {
-            IndirectKind::Draw => 16,
-            IndirectKind::DrawIndexed => 20,
-            _ => 12,
-        };
+        // The record's own size from the repr(C) D3D12 indirect argument layouts (`frame::d3d`).
+        let need = kind.arg_bytes();
         let Some(loc) = self.span(base + args_offset, need, "indirect arguments past their buffer object run") else {
             self.fail("indirect arguments over memory that is not committed", || format!("{:#x}", base + args_offset));
             return;

@@ -280,6 +280,36 @@ impl ResourceDesc {
 
 /// The hand-written offsets above against `#[repr(C)]` mirrors of the D3D12 structs (sizes as in
 /// d3d12.h): a mismatch fails here.
+/// `D3D12_DRAW_ARGUMENTS` (`d3d12.h`, 16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawArguments {
+    pub vertex_count_per_instance: u32,
+    pub instance_count: u32,
+    pub start_vertex_location: u32,
+    pub start_instance_location: u32,
+}
+
+/// `D3D12_DRAW_INDEXED_ARGUMENTS` (`d3d12.h`, 20 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawIndexedArguments {
+    pub index_count_per_instance: u32,
+    pub instance_count: u32,
+    pub start_index_location: u32,
+    pub base_vertex_location: i32,
+    pub start_instance_location: u32,
+}
+
+/// `D3D12_DISPATCH_ARGUMENTS` / `D3D12_DISPATCH_MESH_ARGUMENTS` (`d3d12.h`, 12 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DispatchArguments {
+    pub thread_group_count_x: u32,
+    pub thread_group_count_y: u32,
+    pub thread_group_count_z: u32,
+}
+
 #[cfg(test)]
 mod layout {
     use std::mem::{offset_of, size_of};
@@ -357,5 +387,17 @@ mod layout {
         let u = offset_of!(CopyLocation, union);
         assert_eq!((offset_of!(CopyLocation, kind), u, u + offset_of!(PlacedFootprint, footprint), u + 8 + offset_of!(Footprint, row_pitch)), (8, 16, 24, 40));
         assert_eq!(size_of::<Viewport>(), super::Viewport::SIZE);
+        assert_eq!(
+            (size_of::<super::DrawArguments>(), offset_of!(super::DrawArguments, start_instance_location)),
+            (16, 12)
+        );
+        assert_eq!(
+            (size_of::<super::DrawIndexedArguments>(), offset_of!(super::DrawIndexedArguments, base_vertex_location), offset_of!(super::DrawIndexedArguments, start_instance_location)),
+            (20, 12, 16)
+        );
+        assert_eq!(
+            (size_of::<super::DispatchArguments>(), offset_of!(super::DispatchArguments, thread_group_count_z)),
+            (12, 8)
+        );
     }
 }

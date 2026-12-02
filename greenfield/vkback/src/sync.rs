@@ -209,6 +209,18 @@ impl VulkanBackend {
         self.need_barrier = false;
     }
 
+    /// Pre-op guard for `execute_indirect`: skips the redundant first `pre_op` in direct precise
+    /// mode when no barrier, conflict, staged descriptor write, or GPU timeline mark is pending,
+    /// because `clamp_prologue` records before `cb` and the trailing `draw_call`/`dispatch_call`
+    /// runs `pre_op` once for the actual op (matching vkd3d-proton `d3d12_command_list_ExecuteIndirect`).
+    pub(crate) fn pre_op_indirect(&mut self, cb: vk::CommandBuffer) -> vk::CommandBuffer {
+        if self.precise && self.direct && !self.conflict && !self.need_barrier && !self.after_barrier && self.pending.is_empty() && !self.marks_on {
+            cb
+        } else {
+            self.pre_op(cb, crate::INDIRECT_CLASS)
+        }
+    }
+
     /// Direct mode: the command buffer that holds this epoch's ExecuteIndirect argument clamps, the
     /// clamp pipeline bound. The first clamp of an epoch ends the current command buffer there and
     /// puts the prologue between it and a new one for the rest of the epoch; later clamps of the epoch
