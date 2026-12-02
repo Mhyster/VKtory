@@ -18,7 +18,9 @@ impl VulkanBackend {
         };
         let (off, len) = (first * esize, (num * esize).min(rsize.saturating_sub(first * esize)));
         // VKB_WATCH_SHADER: the decoded view next to its description (`watch_dump`).
-        if let Some(d) = self.slot_dbg.get_mut(&index) {
+        if !self.slot_dbg.is_empty()
+            && let Some(d) = self.slot_dbg.get_mut(&index)
+        {
             d.push_str(&format!(" => buffer {:#x}+{len:#x} entry {entry:#x}", base + off));
         }
         // One `locate_span` for the view, its raw twin and its texel form (`write_buffer`; where
@@ -26,13 +28,13 @@ impl VulkanBackend {
         // form read null with the slot).
         let at = base + off;
         let kind = if srv { 0 } else { 1 };
-        if typed && at % self.texel_align() != 0 && at % self.view_align() == 0 {
+        if typed && !at.is_multiple_of(self.texel_align()) && at.is_multiple_of(self.view_align()) {
             // A texel form off its alignment gets an exact copy, only where the view itself is
             // located: found now, not aside.
             if self.write_buffer(index, slot_addr, kind, at, len, entry, false, true, None, true) {
                 self.exact_texel(index, srv, format);
             }
-        } else if !self.write_buffer(index, slot_addr, kind, at, len, entry, false, true, typed.then_some((srv, format)), false) && typed && at % self.view_align() != 0 {
+        } else if !self.write_buffer(index, slot_addr, kind, at, len, entry, false, true, typed.then_some((srv, format)), false) && typed && !at.is_multiple_of(self.view_align()) {
             self.exact_texel(index, srv, format);
         }
     }
@@ -75,10 +77,10 @@ impl VulkanBackend {
     /// was collected.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_buffer(&mut self, index: u32, slot_addr: u64, kind: u32, addr: u64, len: u64, entry: u32, cbv: bool, twin: bool, texel: Option<(bool, u32)>, now: bool) -> bool {
-        if let Some(c) = crate::envc!("VKB_COVER").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
-            if !cbv && addr <= c && c < addr + len {
-                eprintln!("[cover] {} view slot {index} {addr:#x}+{len:#x} covers {c:#x} (pipeline {:#x})", if kind == 0 { "SRV" } else { "UAV" }, self.rec.cur_pipeline);
-            }
+        if let Some(c) = crate::envc!("VKB_COVER").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            && !cbv && addr <= c && c < addr + len
+        {
+            eprintln!("[cover] {} view slot {index} {addr:#x}+{len:#x} covers {c:#x} (pipeline {:#x})", if kind == 0 { "SRV" } else { "UAV" }, self.rec.cur_pipeline);
         }
         self.view_addr.insert(slot_addr, addr);
         // The stride table first: a slot that ends up null below must not keep the previous view's
@@ -105,9 +107,8 @@ impl VulkanBackend {
         // A view of address 0 (a null CBV, an unset buffer view) reads as null, as the D3D12 path's
         // "buffer None"; returning without a write left the slot's previous descriptor in place.
         if addr == 0 {
-            stride_now(self);
             self.note("buffer view of address 0 (null)", || format!("slot {index} len {len}"));
-            self.write_null_slot(index);
+            self.write_null_slot_with_stride(index, st.map(|_| entry));
             return false;
         }
         // A view that does not start on 4 bytes is no storage buffer the GPU can take (bound in
@@ -116,7 +117,7 @@ impl VulkanBackend {
         // byte (a buffer descriptor's base is a byte address): it gets a copy of its bytes, copied
         // before every op that reads it, an unordered one written back where changed
         // (`exact_view`); over no title memory it is null.
-        if addr % self.view_align() != 0 {
+        if !addr.is_multiple_of(self.view_align()) {
             stride_now(self);
             self.write_null_slot(index);
             if u64::from(index) >= SLOT_STRIDES_COUNT {

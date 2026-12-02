@@ -7,3 +7,6 @@ edition = "2021"
 ash = "=0.38.0"
 libc = "=0.2.191"
 
+
+[lints]
+workspace = true

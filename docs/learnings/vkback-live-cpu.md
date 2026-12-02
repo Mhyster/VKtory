@@ -1,10 +1,11 @@
 # vkback live: where the renderer thread's CPU time goes (world, standalone)
 
-## Current state (2026-11-27)
+## Current state (2026-12-01)
 
 - History of the renderer-CPU work from 419 ms (w10) to about 50 ms p50 (g29/g30) on
-  greenfield/live3-cpu and greenfield/main-cpu. Since then: perf-spikes.md (hand-offs 1-3,
-  slot-read regression fixed in 5bfde4ca).
+  greenfield/live3-cpu and greenfield/main-cpu, then PR #116 (`ViewTable::resolve_ref`,
+  `Paged::slot_mut`), PR #48 (`NotAView` cached), and the primary-heap `slot_reads` fast
+  path (below: renderer CPU 38.1 -> 31.4 ms/frame and 18.4 -> 20.3 fps in the house dock save).
 - Lessons still in force: time batches, count per event; a hash map per slot read is a cache
   miss per read (paged array, Fx with the final rotate); vkQueueSubmit is 1.1-1.5 ms in the
   kernel, so a submission thread sends it; an instrument on the measured thread can be the
@@ -242,3 +243,50 @@ prints per-frame medians and draws six frames (`lat.html`; p25 below).
   ef021d00). Two runs each: before g23/g24 p99 275 / 3,706 ms, 14.2 / 11.2 fps; after g29/g30
   p99 146 / 121 ms, max 652 / 191 ms, p50 50.5 / 49.2 ms, 20.0 / 20.0 fps.
 - Lesson: an instrument on the measured thread can be the spike it shows; time the instrument too.
+
+## Slots that are no view, cached (2026-12-01)
+
+- **Cause (code read).** live/slots.rs cached only slots that resolved to a view, so every read of a slot whose
+  words are no view (`Resolved::NotAView`: the tag is not `vVIE`, e.g. a render-target record) was resolved,
+  noted and nulled again (~11.5k index slots a present, prison30.md). `NotAView` comes from the words alone
+  (frame views.rs `resolve` checks the tag before the table) and its write is the same null each time, so it is
+  cached like a view; answers that depend on the table (stale generation, past the table, bad shape) are not.
+  The backend's own writes to a slot uncache it as before (`forget_slots`).
+- **Measured (two pairs, one run a side each; RX 9070 XT 16 GB, Ryzen 5 9600X, Mesa 26.3.1, the player's own
+  save left standing, 180 s after a 120 s load):** recording and submitting lists 13.7/13.7 -> 12.3/13.2 ms a
+  frame (vk.log 5 s lines); renderer thread 77.8/77.2 -> 73.6/76.1 % of a core; fps 27.9/26.7 -> 29.5/26.9
+  (inside the run-to-run spread). A small renderer saving, not a frame-rate change by itself.
+- **What is left (counted, house scene, two more runs of the same build):** of ~23M slot reads per 5 s, 66 % hit
+  the cache. ~2.2M per 5 s still resolve to no view, and all of them lie inside the view heaps (a counter at the
+  insert: 2,231,203 of 2,231,862 in one window). They miss although they are cached, so their words differ from
+  the last read or the address is new (sampled words: float triples, small counters, `ffffffff` fills). No cache
+  holds those; only fewer reads would (the descriptor heap as one array, TASKS.md).
+
+## Primary-heap fast path, fused null/stride jobs, and move-to-front Issues (2026-12-01)
+
+- **Targets (code reading + house dock baseline `ab7b4e6`):** even at 66 % cache hits (~20-23M slot reads and
+  ~6.2-7.6M descriptor writes per 60 presents), `slot_reads at Execute` took ~12.9 ms/f and `slot_reads in lists`
+  ~4.9 ms/f because every primary-heap lookup still hashed through `Paged`'s page table + recent ring,
+  `NotAView`/`addr==0` nulls emitted separate `Job::Bytes` stride updates, `Issues` hashed string keys per
+  write (`"slot is not a view"` ~1.85M/60f, `"ExecuteIndirect..."`, `"buffer view of address 0"` ~96k/60f), and
+  `ViewRef::Placed` packed `[u32; 14]` into `[u8; 56]` for `ResourceDesc::parse` and timed five sub-labels per slot.
+- **Change:**
+  1. `Paged<T>` (`slotcache.rs`): flat 32-byte-strided `primary: Vec<T>` covering `[primary_start, primary_end)`
+     (synced via `set_primary`), used by `slot_cache` in `slot_reads_inner` and `view_addr` in `rebuild_view_heaps`.
+  2. `descjob.rs` + `slotwrite.rs` + `bufview.rs`: fused optional stride+address write into `Job::Null`, merged
+     `aside.borrow_mut()` in `run_job`, skipped empty pushes via `Aside::collect_null` / `aside_null_slot`, and
+     routed `addr == 0` buffer views + `stride_owed` zeros through `write_null_slot_with_stride`.
+  3. `notes.rs`: move-to-front `Vec<(Cow<'static, str>, Issue)>` for `Issues` instead of `FxMap<String, Issue>`.
+  4. `live/slots.rs` + `slotwrite.rs`: precomputed primary-heap `index` passed into `slot_read_at_index`,
+     `write_slot_uncounted_at`, and `slot_retry_*_at`; batched `ev_counts` updates.
+  5. `frame/d3d.rs` + `slotwrite.rs`: `ResourceDesc::from_words` and `flags_of_words`, evaluated lazily only when
+     `targets.at(address)` or missing `!images.contains_key(&id)` needs them, dropping the 56-byte pack and unused
+     sub-label timers.
+- **Measured (interleaved A/B/B/A on `boat-sarc0`, House dock, RX 9070 XT, Mesa 26.3.1, base `ab7b4e6`, steady
+  60-present windows `shown >= 1150`):**
+  - `live: slot_reads at Execute`: `12.76 / 13.05 ms/f` (A mean `12.91`) -> `9.72 / 9.09 ms/f` (B mean `9.41 ms/f`, `-27.1%`)
+  - `live: slot_reads in lists`: `5.04 / 4.81 ms/f` (A mean `4.93`) -> `4.37 / 3.91 ms/f` (B mean `4.14 ms/f`, `-16.0%`)
+  - Unit slot cost `(idx + list) / reads`: `46.5 / 53.0 ns` -> `41.5 / 40.5 ns` (`-17.6%`)
+  - `renderer thread on CPU`: `38.92 / 37.23 ms/f` (mean `38.08`) -> `31.98 / 30.87 ms/f` (mean `31.43 ms/f`, `-17.5%`)
+  - `aside` helper / submit wait: `10.19 / 9.78` -> `9.17 / 8.17 ms/f`; wait `1.97 / 1.22` -> `1.12 / 0.79 ms/f`
+  - Frame rate / median: `17.89 / 18.91 fps` (`55.87 / 52.95 ms`) -> `20.04 / 20.51 fps` (`50.01 / 48.79 ms`, `+10.2% fps`).

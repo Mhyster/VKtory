@@ -361,3 +361,86 @@ write-combined space go to VRAM. `UMEM_PLACE`, `UMEM_VRAM_MAX_MB`, `VICTORY_UMEM
 - **Open (no switch needed):** which half gives the gain, the 0x2404 heaps in GTT-WC (2.2 GB, spilled by the cap)
   or the write-combined pool allocation (768 MB) in VRAM; b2 alone was confounded by let-go churn. A repeat b0/b3
   pair and a split arm would settle it. The cap goes when one VRAM budget covers title memory and the arena (row 5).
+
+## Title memory under GPU-written images is backed twice (rtmem, 2026-12-01)
+
+- Boat start (<scratch>/rtmem/runs/r2, main f1fd83ee5 + census, `UMEM_MEMREPORT=1`): the title memory umem backs
+  under vkback's GPU-written arena images (render target, depth, UAV; 980 of 1,188 with an address in `targets_at`) is
+  **1,590 MB VRAM + 58 MB GTT cached**, each physical byte once (merged by backing address). It sits in the 0x2404 WC
+  heap (0xd8a800000) and the 0x2404 WC view space (0xfac900000), i.e. in the memory the contract places in VRAM: about
+  half of umem's 3,031 MB VRAM title memory. Our arena images (~4.0 GB) hold the same resources a second time.
+- Texture copies' source ranges: 1.33-1.66 GB backed, all GTT cached, needed (the title or DirectStorage writes
+  them); 0 MB overlap with the GPU-written ranges.
+- GPU-written textures are not in `placed_at` (only `targets_at`, one id per address); the census uses `img_bytes`
+  as the length. *Solid* for the order of magnitude (one run, every line identical); exact MB limited by those two.
+- Structural fix candidate: bind GPU-written images in place over their title memory (umem's chunks export since
+  #121), arena copy only where size/alignment/run do not fit. Open: whether anything reads those pages in place
+  (texback writes a few back), and how many targets fit.
+- Census code: worktree VIctory-wt/rtmem, branch rtmem 94bcc4d61 (`umem::Memory::backed_by_kind`, residency.rs
+  `mem_report`); diagnostic, not merged.
+- **Update (rtsize, 2026-12-01, <scratch>/rtsize/runs/s2-s3, branch rtsize 08ef77fc8):** the gap from ~4.0 GB of
+  images to 1.7 GB backed is **title aliasing, not size**. Of 4,041 MB (our arena pieces): RADV larger than the title's
+  data planes +47 MB net (518 images +59, 108 -11; `frame::texture::console_layout`); same title address overlap
+  162 MB (312 pairs, 0 with the same description); reserved but uncommitted 0 MB; **the same physical pages under
+  different title addresses 2,136 MB** (committed 3,831 -> backed 1,696). Device memory shared by pairs: 2,331 pairs,
+  5,486 MB pairwise, 2,019 of them at different title addresses: transient targets time-sharing memory (few pairs
+  bound in the same frame: 11-25). Only 6 pairs (61 MB) share a description, which is the stale-contents risk that
+  `alias_at` (exact address) does not cover.
+- rtmem's "208 images without an address" is wrong: all 1,188 have their own address; `targets_at` keeps one id per
+  address, so the later image displaces the earlier ones (`Targets::own` now keeps each).
+- So in-place binding could save up to ~4.0 GB VRAM (the arena share), not ~1.6 GB. 518 images (1,369 MB ours) do
+  not fit in the title's data-plane size; 670 (2,672 MB) do; alignment/run not measured yet. Aliasing in place
+  needs UNDEFINED/clear on first use after a switch, as the title does on the console.
+- Census: `UMEM_MEMREPORT` memory line "GPU-written arena images ..." (vkback rtsize.rs, umem census.rs `under`/`pieces`);
+  ~1.2 ms per report (median, max 4.9 ms) on the renderer thread.
+
+## Chunks without export: the title's CPU views mmap the driver's DRM fd (rtinplace, 2026-12-01)
+
+Not on main: this describes branch greenfield/rtinplace (not merged). Main still exports its chunks (OPAQUE_FD).
+
+- **Why chunks must not be exported for render targets in place** (*Solid*, RADV 26.3.1 source + probe
+  <scratch>/rtinplace/probe/probe.c under VVL): an image bound to exported memory must declare the handle type
+  (VUID-vkBindImageMemory-memory-02728). RADV then (a) requires a dedicated allocation for every external image whose
+  tiling is not LINEAR, whatever the handle type (radv_device.c `requiresDedicatedAllocation = external_handle_types &&
+  tiling != LINEAR`, VUID-01445; the reason is the BO metadata `radv_GetMemoryFdKHR` writes for importers), and (b)
+  turns DCC and HTILE off for every external image (radv_image.c `radv_use_dcc_for_image` unless DRM-modifier tiling,
+  `radv_use_htile_for_image` requires `!external_handle_types`; RADEON_SURF_SHAREABLE). Sparse + external images are
+  refused (radv_formats.c `get_external_image_format_properties`). LINEAR + OPAQUE_FD binds cleanly, but depth cannot be
+  linear (FORMAT_NOT_SUPPORTED for D32, D32S8). OPTIMAL colour and depth on plain memory at an offset: clean.
+- **How the CPU views work without export** (*Solid*, probe alias.c): plain HOST_VISIBLE memory, vkMapMemory once; the
+  kernel's description of that mapping (`PROCMAP_QUERY` ioctl on /proc/self/maps, Linux 6.11+) names the render node
+  and the BO's mmap offset; `mmap(MAP_SHARED|MAP_FIXED)` of RADV's own render-node fd at that offset works at any
+  further address, coherent both ways. Dead ends: `mremap(old, 0, ...)` duplication fails with EFAULT (TTM mappings are
+  VM_PFNMAP/VM_DONTEXPAND); our own `open()` of the node cannot map the offset (EACCES: DRM grants mmap offsets per open
+  file); VK_EXT_map_memory_placed maps whole memories only on RADV (`memoryMapRangePlaced` unsupported).
+  **The DRM fd maps only from a BO's first page** (amdgpu's mmap is `drm_gem_mmap`, an exact lookup of the object's
+  offset: EINVAL for offset + 64 KiB). A piece further into a chunk is mapped together with the bytes before it at a
+  free address, moved to the title address with `mremap` (same size: a move, which VM_PFNMAP allows) and the prefix
+  unmapped. Cost (umem bench, release): re-pointing a 64 KiB CPU view 7-9 us against 3-4 us through the dma-buf.
+  The fd is matched by the node file's st_dev/st_ino (what /proc reports, 0:9 here), not the char device's st_rdev.
+- **This depends on RADV/libdrm internals, outside the Vulkan spec but not against it:** libdrm `amdgpu_bo_cpu_map`
+  mmaps the device fd at the BO's offset, and we find that fd (by device number, and by mapping a test allocation both
+  ways) and the offset through /proc. The validation layers see nothing of the extra mappings. A driver that does it
+  differently fails umem's setup check (`chunk.rs` `Mode::pick`) and umem exports its chunks as before (loud line at
+  start; render targets then stay in the arena). `UMEM_CHUNK_EXPORT=1` forces that fallback (rule 41).
+- Code: greenfield/rtinplace 3273b3716 (umem `chunk.rs`; `make_linear_in_place` on plain memory: no external info,
+  PREINITIALIZED -> GENERAL keeps the contents per spec). Validation runs: <scratch>/rtinplace/report.md.
+- Reference for aliasing once targets are in place (vkd3d-proton command.c): an enhanced texture barrier with
+  LayoutBefore UNDEFINED becomes an oldLayout UNDEFINED transition (discard; metadata initialised), with or without the
+  DISCARD flag (FIXME there); a legacy aliasing barrier is only a memory barrier, and the UNDEFINED transition is
+  deferred to the activating full-subresource command (full clear, full CopyResource, Discard).
+
+## Fork hints from issue #17 (VIctory-xmem, a contributor's RX 9070, 2026-12-01): page churn and texture slack
+
+Measured on the xmem fork's D3D12 path, not on greenfield: hints for our placement and arena design, not facts about
+umem/vkback.
+- **"Never CPU-touched" does not mean "won't be touched".** Pages moved to VRAM by its residency went back down
+  because the CPU touched them: prison cell 17-19 % of moved pages in 7 min, open world 55 % (20.2k of 36.5k);
+  very few within 1 s, most after 30 s to a few minutes; the "seen, never touched" source churns as much (10.1k of
+  20.5k). A longer quiet period before moving would catch little. Fps: cell +10 %, open world equal with worse 1 %
+  lows. For our placement (step 4 of the design above): a page's past CPU silence is a weak predictor in streaming
+  scenes; measure churn before moving pages on that basis.
+- **Texture-pool slack:** 64 MiB blocks left ~3.3 GB of slack; 16 MiB blocks + best fit + compaction of sparse blocks
+  (GPU copy, descriptor swap) brought it to ~100 MB in the cell (VRAM peak -1.2 GB, fps unchanged until residency
+  used the room: +6 %), but 1.3 GB while driving (streaming outpaces compaction) and stutter when compaction starts.
+  Our arena: 0.8-1.1 GB free in 32-34 blocks in the boat start (`memory:` line), 256 MiB largest free range.

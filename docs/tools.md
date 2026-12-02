@@ -88,6 +88,40 @@ maintainer from reports; the owning or next agent fills in the exact commands.
   frame capture without the RenderDoc layer (a RenderDoc capture freezes the game ~5 min and writes ~9 GB, so it is
   not on by default); keys reach the game only with focus.
 
+### Target-less draws over 3 frames (VKB_TLCAP, tlcap.rs, flickercap)
+- **Answers:** what draws with no colour or depth target do over consecutive frames, which RenderDoc cannot capture
+  here: per draw its list, pipeline, rasterizer state, viewport/scissor/area and the UAV/SRV images and UAV buffers its
+  slots show; the first later read of each written image with the title barriers and list starts in between; slots read
+  while null for a cause that passes (show_new_later, slot retries with their cause, refused_slots; for every op, so
+  also "newly made images show empty"); copies of the written images before and after each run of such draws.
+- **Run:** `VKB_TLCAP=1` (`log` = no copies; the copies add a barrier and end the render pass, which could hide a race)
+  plus `VKB_LIVE_SHOT`, then F9 marks (each records the next 3 frames; a mark while one records is refused).
+  User: `env PLAY_BUILD=<bin> VKB_TLCAP=1 <scratch>/play/play.sh boat`. Scripted: `<scratch>/flickercap/smoke.sh <name>`
+  (boat start without skip, `MARKS="10 12 14 16"` world seconds, `EXTRA="VICTORY_VKBACK_DEDUPE=check"` for complete
+  per-op slot sets, `TL=log`). Output `<run>/tlcap-markN.txt` + `tlcap-markN-f<F>-<seq>-<before|after>-<id>.bin`.
+- **Read:** `python3 greenfield/tools/tlcap.py <run> [--mark N] [--spirv]`: texels each run changed, texels differing
+  between frames with a coarse grid; `--spirv` = image writes / image atomics / atomics by kind / interlock / kills per
+  shader from the shader store; A-B-A texels (f0 == f2 != f1, flicker rather than motion) with their places.
+- **Where:** vkback `tlcap.rs`; hooks in sync.rs `pre_op_precise`, lib.rs `barrier`/`barrier_groups`/`sync`/`end_list`,
+  slotwrite.rs, arena.rs `hold_new`, notes.rs `note`, live.rs `mark`, live/present.rs.
+- **Cost:** off: one env check per hook. On: one 384 MiB host-cached buffer at the first mark (18-102 ms there), the copies
+  ride in the lists' command buffers; files on the `vkback-tlcap` thread (bounded queue, drop + count). A boat mark
+  ~10 MB of copies.
+- **Look-back (for a glitch F9 can only follow):** any `VKB_TLCAP` value keeps the last 60 shown frames at 960x540
+  (present/lookback.rs, 118 MiB host-cached, blit + copy in each present's own submission); `VKB_TLCAP=1` also the last
+  60 presents' target-less images (tlcap.rs stage ring, 11 MiB, images over 192 KiB a frame left out and counted).
+  F9 dumps both, the frames BEFORE the press: `<run>/tlring-markN.{bin,txt}`, `tlstage-markN.{bin,txt}` (dump threads,
+  300 ms after the press). Read: `tlcap.py <run> --ring [--png] [--thr 6]`: frames whose 32x32 screen blocks differ
+  from both neighbours while those agree, with the stage images' one-frame texels per present; `--png` writes
+  prev/cur/next strips. In camera motion it also flags cuts and pans, so look at the strips. The stage copies add a
+  barrier at each target-less run's end every frame; `VKB_TLCAP=log` gives the frame ring with no change to rendering.
+- **Also:** each draw line names its arguments (direct counts or the indirect buffer). Every op that reads a
+  target-less draw's image gets its UAV images copied after it (`consumer` copies, once per frame and image), and
+  tlcap.py compares them frame to frame.
+- **Limits:** slot reads of an Execute's index slots or an earlier call do not count for the op. A draw with no UAV
+  image among its slots then gets the UAV images of the first 16 slots of each descriptor table its programs read
+  (from what each slot was last written with). Indirect draw counts are not read back. Copies are mip 0 only. Readers through copy/resolve sources are not tracked. One mark at a time.
+
 ### Screenshots: `<VKB_LIVE_SHOT>.req` / `.src` (present/shot.rs, fastshot 2026-11-29)
 - **Answers:** what the window showed on N consecutive frames (picture gate bursts, run2.sh SHOTS/LOAD_SHOT/
   MANUAL_SHOTS), and on request the title's raw present source before the window scale.
@@ -128,6 +162,20 @@ maintainer from reports; the owning or next agent fills in the exact commands.
   kind/reason in vk.log, all counted as issues. Since loud-fail each entry is a rule-32 error (`umem::loud::fail`), so
   `VKB_STRICT=1` aborts on the first one.
 - **Where:** vkback `clampreport.rs` + `shaders/clamp.comp` (c20b90789).
+
+### Loud-error report at run end (loud-summary.py)
+`greenfield/tools/loud/loud-summary.py <run dir>` writes `<run>/loud.txt`: each loud kind with its hits, first-seen
+time and owner (a docs/TASKS.md heading that quotes the kind's text; open issues too with `GH_TOKEN` and
+`--issues`). A kind printed as UNKNOWN has no owner: open an issue with its text (AGENTS.md "Read the loud errors
+after every game run"). `tools/play.sh` runs it when the game exits (`LOUD_ISSUES=1` adds the issue lookup);
+`--strict` exits 3 when a kind has no owner. Matching rules are in the script's docstring.
+
+### Thread stacks at set times (VICTORY_STACKS)
+`VICTORY_STACKS=<s>,<s>,...` (victory-loader `stacks.rs`; `VICTORY_STACKS_REGS=1` adds registers) prints every
+thread's stack as module+rva at those seconds: the way to find what the title waits on. **Limit:** it suspends each
+thread with `SuspendThread`, which Wine delivers as SIGUSR1; a run with it once ended in a nested exception inside
+Wine's `usr1_handler` that the same run without it did not show (issue #62). So in a crash hunt, a fault right after
+a sample is suspect: repeat without `VICTORY_STACKS` before reading it as the title's.
 
 ### Rule-32 errors and strict mode (VKB_STRICT)
 - **Answers:** which title data or calls broke what our code expects in a run (unknown resources, uncommitted memory,
@@ -290,19 +338,38 @@ maintainer from reports; the owning or next agent fills in the exact commands.
   (greenfield/save).
 - **Cost:** nothing measurable (a few lines per save). **Limits:** drops lines if stderr stalls (counted).
 
-### victory-hle unit tests under wine (xtest.sh)
+### victory-hle unit tests under wine
 - **Answers:** whether victory-hle's lib tests pass (they only build for Windows with `--features diagnostics`).
-- **Run:** build `tools/lock.sh build save-xtest cargo xwin test --no-run -p victory-hle --features diagnostics --target
-  x86_64-pc-windows-msvc -j 6 > <scratch>/save-fix/xtest-build.log 2>&1`, then `<scratch>/save-fix/xtest.sh
-  [filter]` (`W=<worktree>`; output in xtest-out.txt). Needs the untracked victory-loader `pool_sites.rs` in the
-  worktree (copy from VIctory-gf-mainmerge).
-- **Cost:** ~2-5 min build, ~10 s run, no GPU lock. **Limits:** the NTFS link-limit test always fails under wine.
+- **Run:** `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=$PWD/tools/proton-run.sh cargo xwin test -p victory-hle
+  --lib --features diagnostics --target x86_64-pc-windows-msvc -j 6` (a test-name filter goes after `--`).
+  When the worktree is on a path this wine cannot see (a `/run/host/...` mount), build with `--no-run`, copy
+  the exes from `target/x86_64-pc-windows-msvc/debug/deps/` into a `$HOME` directory and run
+  `tools/proton-run.sh <dir>/victory_hle-*.exe` (and the `tests/*-*.exe` binaries) from there.
+- **Cost:** ~2-5 min build, ~10 s run, no GPU lock. **Limits:** the NTFS link-limit test always fails under
+  wine (it needs a real NTFS temp folder); 2026-12-01: 169 passed, that 1 failed, 2 ignored, the three
+  integration tests pass.
 
 ## Standalone Vulkan tools (greenfield/tools)
-- `vk-replay <capture> --containers DIR --present N` replays a captured present using the capture's
-  shader containers in `DIR`. `VKB_DRY=1` stops after collecting the present and preparing its shaders.
-- `vk-scopetest`: on-card memory-scope probe (known-wrong). `vk-texdiff`, `vk-restore-test`,
-  `vk-store` *(to complete: question + command each)*.
+- `vk-scopetest`: on-card memory-scope probe (known-wrong). `vk-store` *(to complete: question + command)*.
+
+### One-mutable-binding descriptor heap probe (vk-mutprobe, 2026-12-01)
+- **Answers:** whether set 0's seven typed bindings can become one `VK_DESCRIPTOR_TYPE_MUTABLE_EXT` binding
+  (docs/TASKS.md "Descriptor heap as one array", issue #57): extension/feature/`VK_EXT_descriptor_heap`
+  presence, per-type descriptor sizes, the one-binding layout's size against `layout::make`'s, whether the
+  real 3,342,336-slot buffer allocates device local and BAR-mapped, and - by dispatching a test shader - how
+  one mutable slot serves every access kind, what `vkGetDescriptorEXT` for `MUTABLE_EXT` returns, where
+  concrete-type descriptors must sit in the slot, the null forms, and the ACO assembly that shows the
+  driver's own descriptor loads. Answers so far on the reference card: in the tool's output header (learnings
+  descriptor-heap-array.md). No game run.
+- **Run:** `cargo run -p vkback --bin vk-mutprobe` (needs `spirv-as` on PATH; `--asm <file>` writes the test
+  shader's ACO assembly). Under the validation layer for the VVL view: the rule-35 environment variables
+  around it. Cross-family reads (an image descriptor's bytes through a buffer op) fault the GPU; the tool
+  only dispatches same-family reads and one valid descriptor per slot.
+- **Where:** vkback `src/bin/vk-mutprobe.rs` (self-contained device, the test SPIR-V in the file).
+- **Cost:** seconds; the sizes section allocates the full 102 MiB layout briefly.
+- **Limits:** RADV/GFX12 only in what it proves (the payload layout is the driver's); the mutable-typed
+  `vkGetDescriptorEXT` route is dumped, not dispatched (a half-written slot's buffer address is garbage and
+  faults).
 
 ## Vulkan API misuse
 
@@ -324,6 +391,13 @@ maintainer from reports; the owning or next agent fills in the exact commands.
   inside shaders) are off: `<scratch>/cmdpool2/vvl.sh` has them, for debugging only.
 
 ## Performance
+
+### Save points
+- `tools/save.sh backup|restore|add|list`: named copies of the title's save folder in the prefix
+  (`VKTORY_PREFIX`), kept under `VKTORY_DATA/saves-backup/`. `add <name> <zip-or-dir>` stores a save without
+  touching the current one. `play.sh` with `VKTORY_SAVE=<name>` restores that copy for one run and puts the
+  saves from before back when the run ends (a killed run leaves them as `before-run-<run>`), so a scene starts
+  from the same point every time.
 
 ### Frame flight recorder: every frame of a run, the slow ones explained (frec + frames.py, boat30, boat30-2)
 - **Answers:** which frames of a run are over 33.3 ms (over ALL frames of the world window, not a steady state),
@@ -381,11 +455,17 @@ maintainer from reports; the owning or next agent fills in the exact commands.
   `START=boat SKIP_REPEAT=6 WORLD_SECS=135 PROF_AT="115 125"` for the boat deck). Offline:
   `python3 greenfield/tools/gpuprof/names.py names.tsv` (once, reads the shader store), then
   `python3 greenfield/tools/gpuprof/attr.py <run> [k] --names names.tsv [--top N] [--class REGEX]`.
+  For all profiled frames at once, or an A/B of two runs, use
+  `python3 greenfield/tools/gpuprof/compare.py <runA> [runB] --names names.tsv [--top N]`: it reports
+  mean ms/frame and, with two runs, B-A deltas by class, shader family, pass and title list (numbered
+  in frame order like passes; the `gpuprof list` lines name each one's title id). It also adds the
+  `sync` class (barriers + descriptor copies), which sits outside `attr.py`'s op spans. The shader
+  classification lives in `classes.py`, shared by both tools.
 - **Where:** vkback `gpuprof.rs` (`gpuprof op/pipe/passdesc` lines in vk.log, greenfield/prison-perf 5998548cc),
   `greenfield/tools/gpuprof/`.
 - **Cost:** no extra run; the profiled frame waits for the GPU (one hitch); ~15k log lines per profiled frame.
 - **Limits:** the marks serialise the frame: sums are upper bounds (prison 48.7 ms marked vs 45.5 ms unmarked busy),
-  good for ranking; the clamp prologue and texture refresh copies are outside the op spans; classes are name regexes
+  good for ranking; the clamp prologue is still outside the op spans (its command buffer is long-lived, so start/end marks produced bogus multi-second spans); texture-refresh copies are marked; classes are name regexes
   (attr.py `label`).
 
 ### Translation cost ranking (vk-xlcost + rank.py)
