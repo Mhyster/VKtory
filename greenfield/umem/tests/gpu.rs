@@ -430,3 +430,42 @@ fn gpu_only_pool_view_has_no_cpu_mapping_and_reads_through_backing() {
     h.mem.unview(gpu, 64 * KIB).unwrap();
     h.mem.destroy_pool(pool).unwrap();
 }
+
+/// known-wrong.md ("Pages above 2^40"): a view inside a declared `host_range` (the HLE's CPU-only
+/// pool window) maps CPU bytes without entering the GPU lookup or queueing sparse binds/unbinds.
+#[test]
+fn host_range_pool_view_skips_gpu_binds_and_lookup() {
+    let h = harness(small_cfg());
+    let w = window(256 * MIB);
+    let pool = h.mem.create_pool(Kind::GttCached, 64 * MIB, 4 * MIB).unwrap();
+    let (title, host) = (w, w + 128 * MIB as usize);
+    h.mem.host_range(host, 128 * KIB);
+    let before = h.mem.stats();
+    h.mem.pool_view(pool, 0, 64 * KIB, host).unwrap();
+    h.mem.pool_view(pool, 64 * KIB, 64 * KIB, host + 64 * KIB as usize).unwrap();
+    let after = h.mem.stats();
+    assert_eq!(after.binds_queued, before.binds_queued, "host_range views queue no sparse binds");
+    assert_eq!(after.run_updates, before.run_updates, "host_range views trigger no run_updates");
+    assert!(h.mem.locate(host).is_none(), "host_range is not entered in the GPU lookup");
+    // CPU writes through the host_range alias are visible through a title GPU view of the same page,
+    // and GPU writes to the title view are visible through the host_range CPU alias.
+    // SAFETY: `host` and `title` are mapped writable by `pool_view`.
+    unsafe { wr(host + 4096, 0xCAFE_BABE) };
+    h.mem.pool_view(pool, 0, 64 * KIB, title).unwrap();
+    assert!(h.mem.locate(title).is_some());
+    // SAFETY: `title` is mapped readable by `pool_view`.
+    unsafe { assert_eq!(rd(title + 4096), 0xCAFE_BABE) };
+    h.fill(title + 4096, 4096, 0x1234_5678);
+    // SAFETY: `host` is mapped readable by `pool_view`.
+    unsafe { assert_eq!(rd(host + 4096), 0x1234_5678) };
+    // Unviewing the host_range drops its CPU mapping with zero GPU unbinds.
+    let before_unview = h.mem.stats();
+    h.mem.unview(host, 64 * KIB).unwrap();
+    let after_unview = h.mem.stats();
+    assert!(!readable(host));
+    assert_eq!(after_unview.binds_queued, before_unview.binds_queued);
+    assert_eq!(after_unview.unbinds_left, before_unview.unbinds_left);
+    // Destroying the pool unmaps the remaining host_range page cleanly.
+    h.mem.destroy_pool(pool).unwrap();
+    assert!(!readable(host + 64 * KIB as usize));
+}

@@ -185,7 +185,7 @@ impl Memory {
         st.blocks.insert(id, BlockState { kind: kind_got, extents: Vec::new(), mappings: BTreeSet::new() });
         let mut out = Vec::new();
         for x in &extents {
-            self.insert_mapping(&mut st, addr + x.block_off as usize, x.len, id, x.chunk, x.chunk_off, true, true)?;
+            self.insert_mapping(&mut st, addr + x.block_off as usize, x.len, id, x.chunk, x.chunk_off, true, true, true)?;
             let c = &st.chunks[&x.chunk];
             let (memory, memory_offset) = (c.memory, x.chunk_off);
             let t = (addr + x.block_off as usize) as u64;
@@ -214,13 +214,18 @@ impl Memory {
         let _held = if pool { crate::span!("held pool_view") } else { crate::span!("held view") };
         self.unclaim(&mut st, claim);
         for &(dst, len, chunk, chunk_off, _) in &pieces[..mapped] {
+            let gpu = st.mapping_uses_gpu(dst, len);
+            if !gpu && !cpu {
+                crate::loud::fail("umem: host_range view cannot be GPU-only", || format!("{dst:#x}+{len:#x}"));
+                return Err(Error::Invalid("host_range view cannot be GPU-only"));
+            }
             // A CPU view replaced by a GPU-only one leaves its old CPU mapping behind; the callers unview
             // first (victory-hle xmem `hide`), so that is our own bookkeeping gone wrong (rule 32).
             let old = self.carve(&mut st, dst, dst + len as usize, false)?;
             if !cpu && old.iter().any(|r| r.2) {
                 crate::loud::fail("umem: GPU-only view over a CPU-mapped range (its CPU mapping stays)", || format!("{dst:#x}+{len:#x}"));
             }
-            self.insert_mapping(&mut st, dst, len, block, chunk, chunk_off, true, cpu)?;
+            self.insert_mapping(&mut st, dst, len, block, chunk, chunk_off, gpu, cpu, gpu)?;
         }
         res
     }

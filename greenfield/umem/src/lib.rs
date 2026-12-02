@@ -301,7 +301,10 @@ struct PoolState { block: u64, kind: Kind, size: u64, chunk_size: u64, backing: 
 /// `cpu`: the range is mapped for the CPU too (`map_fd` at its title address); false: a GPU-only view
 /// ([`Memory::pool_view_gpu_only`]), bound on the GPU with nothing mapped for the CPU (the caller's
 /// reservation stays as it was).
-struct Mapping { len: u64, block: u64, recs: Vec<(u32, u64, u64)>, chunk: u32, chunk_off: u64, run: u64, cpu: bool }
+/// `gpu`: the range is bound in a sparse window and entered in the GPU lookup; false: a CPU-only
+/// alias in the caller's [`Memory::host_range`] (the HLE's pool window above 2^41, which no shader
+/// or GPU op addresses: `docs/learnings/known-wrong.md`).
+struct Mapping { len: u64, block: u64, recs: Vec<(u32, u64, u64)>, chunk: u32, chunk_off: u64, run: u64, cpu: bool, gpu: bool }
 
 /// `UMEM_LAZY_UNBIND`: a title range unviewed but still bound on the GPU (`State::stale`, by start).
 #[derive(Clone)]
@@ -375,6 +378,12 @@ impl State {
     /// Whether `[start, start + len)` lies wholly in one of the caller's own ranges (`host`).
     fn in_host(&self, start: usize, len: u64) -> bool {
         self.host.range(..=start).next_back().is_some_and(|(_, &e)| start as u64 + len <= e as u64)
+    }
+
+    /// Whether a mapping at `[start, start + len)` needs a sparse GPU window, bind, and lookup
+    /// record: true for title addresses, false for the caller's CPU-only [`Memory::host_range`].
+    pub(crate) fn mapping_uses_gpu(&self, start: usize, len: u64) -> bool {
+        !self.in_host(start, len)
     }
 
     /// Adds `[start, start + len)` to `host`, merged with the ranges it touches.
@@ -1114,42 +1123,53 @@ impl Memory {
         Ok(w)
     }
 
-    /// Enter a mapping into the lookup (and queue its bind).
+    /// Enter a mapping into the lookup (and queue its bind) when `gpu` is true; a CPU-only
+    /// [`Self::host_range`] mapping (`gpu == false`) stays in `st.maps` and `st.blocks` for CPU
+    /// lifetime tracking (`pool_release`, `destroy_pool`, `check_sample`) without creating a sparse
+    /// window, lookup record, or `vkQueueBindSparse` entry.
     #[allow(clippy::too_many_arguments)]
-    fn insert_mapping(&self, st: &mut State, start: usize, len: u64, block: u64, chunk: u32, chunk_off: u64, bind: bool, cpu: bool) -> Result<()> {
+    fn insert_mapping(&self, st: &mut State, start: usize, len: u64, block: u64, chunk: u32, chunk_off: u64, bind: bool, cpu: bool, gpu: bool) -> Result<()> {
         let _t = crate::span!("book insert_mapping");
         let mut recs = Vec::new();
         // The run goes on into the mapping that follows if it is the chunk's next bytes (a run is always committed
         // memory in one chunk: `memory_of`; `locate_span` looks further only for a view longer than it).
-        let run = len + st.maps.get(&(start + len as usize)).filter(|n| n.chunk == chunk && n.chunk_off == chunk_off + len).map_or(0, |n| n.run);
-        let (mut s, e) = (start as u64, start as u64 + len);
-        while s < e {
-            let idx = s >> WIN_SHIFT;
-            let hi = e.min((idx + 1) << WIN_SHIFT);
-            let w = self.window(st, idx)?;
-            // (A mapping across a window boundary gives its second record the mapping's run, an
-            // overestimate by the first record's length; `locate_span` cuts at the window's end.)
-            let c = &st.chunks[&chunk];
-            let off = chunk_off + (s - start as u64);
-            let _l = crate::span!("book lookup insert");
-            let rec = self.lookup.insert(RecordData { start: s, len: hi - s, buffer: vk::Handle::as_raw(w.buffer),
-                buffer_offset: s - (idx << WIN_SHIFT), device_base: w.da, run, backing: c.device_address + off,
-                memory: vk::Handle::as_raw(c.memory), memory_off: off, memory_size: c.size, kind: c.kind.index() as u64 }).map_err(Error::Invalid)?;
-            recs.push((rec, s, hi - s));
-            s = hi;
+        let run = if gpu {
+            len + st.maps.get(&(start + len as usize)).filter(|n| n.gpu && n.chunk == chunk && n.chunk_off == chunk_off + len).map_or(0, |n| n.run)
+        } else {
+            len
+        };
+        if gpu {
+            let (mut s, e) = (start as u64, start as u64 + len);
+            while s < e {
+                let idx = s >> WIN_SHIFT;
+                let hi = e.min((idx + 1) << WIN_SHIFT);
+                let w = self.window(st, idx)?;
+                // (A mapping across a window boundary gives its second record the mapping's run, an
+                // overestimate by the first record's length; `locate_span` cuts at the window's end.)
+                let c = &st.chunks[&chunk];
+                let off = chunk_off + (s - start as u64);
+                let _l = crate::span!("book lookup insert");
+                let rec = self.lookup.insert(RecordData { start: s, len: hi - s, buffer: vk::Handle::as_raw(w.buffer),
+                    buffer_offset: s - (idx << WIN_SHIFT), device_base: w.da, run, backing: c.device_address + off,
+                    memory: vk::Handle::as_raw(c.memory), memory_off: off, memory_size: c.size, kind: c.kind.index() as u64 }).map_err(Error::Invalid)?;
+                recs.push((rec, s, hi - s));
+                s = hi;
+            }
+            crate::timeline::mapped(start as u64, len);
+            if bind {
+                let c = &st.chunks[&chunk];
+                let mem = c.memory;
+                let _q = crate::span!("book queue_bind");
+                self.queue_bind(st, start, len, mem, chunk_off)?;
+            }
         }
-        crate::timeline::mapped(start as u64, len);
-        if bind {
-            let c = &st.chunks[&chunk];
-            let mem = c.memory;
-            let _q = crate::span!("book queue_bind");
-            self.queue_bind(st, start, len, mem, chunk_off)?;
-        }
-        st.maps.insert(start, Mapping { len, block, recs, chunk, chunk_off, run, cpu });
+        st.maps.insert(start, Mapping { len, block, recs, chunk, chunk_off, run, cpu, gpu });
         st.stats.maps_entered += 1;
-        self.set_runs_before(st, start);
+        if gpu {
+            self.set_runs_before(st, start);
+            self.check_reach(st, start, len);
+        }
         st.blocks.get_mut(&block).unwrap().mappings.insert(start);
-        self.check_reach(st, start, len);
         Ok(())
     }
 
@@ -1161,40 +1181,50 @@ impl Memory {
         let hits: Vec<usize> = st.maps.range(..e).rev()
             .take_while(|(&ms, m)| ms + m.len as usize > s).map(|(&ms, _)| ms).collect();
         let mut removed = Vec::new();
+        let mut any_gpu = false;
         for ms in hits {
             let m = st.maps.remove(&ms).unwrap();
-            { let _l = crate::span!("book lookup remove"); for &(r, rs, rl) in &m.recs { self.lookup.remove(r, rs, rl); } }
+            any_gpu |= m.gpu;
+            if m.gpu {
+                let _l = crate::span!("book lookup remove");
+                for &(r, rs, rl) in &m.recs { self.lookup.remove(r, rs, rl); }
+            }
             st.blocks.get_mut(&m.block).unwrap().mappings.remove(&ms);
             let me = ms + m.len as usize;
             removed.push((ms.max(s), (me.min(e) - ms.max(s)) as u64, m.cpu));
-            crate::timeline::unmapped(ms.max(s) as u64, (me.min(e) - ms.max(s)) as u64);
-            if unbind {
-                let (from, to) = (ms.max(s), me.min(e));
-                if st.lazy_now {
-                    // Left bound on the GPU (`UMEM_LAZY_UNBIND`): unbound when its window ends, before its
-                    // chunk range is freed, or replaced by a bind. The CPU view is still mapped here (the
-                    // caller unmaps it after the carve): a sampled range's bytes are hashed now.
-                    st.stale_count += 1;
-                    // (A GPU-only piece has no CPU view to hash: never sampled.)
-                    let sample = (m.cpu && st.stale_count.is_multiple_of(STALE_SAMPLE)).then(|| unsafe { content_hash(from as *const u8, to - from) });
-                    let made = std::time::Instant::now();
-                    st.stale.insert(from, Stale { end: to, chunk: m.chunk, chunk_off: m.chunk_off + (from - ms) as u64, made, sample });
-                    st.stale_age.push_back((made, from));
-                    st.stats.unbinds_left += 1;
-                } else {
-                    let _q = crate::span!("book queue_bind");
-                    self.queue_bind(st, from, (to - from) as u64, vk::DeviceMemory::null(), 0)?;
+            if m.gpu {
+                crate::timeline::unmapped(ms.max(s) as u64, (me.min(e) - ms.max(s)) as u64);
+                if unbind {
+                    let (from, to) = (ms.max(s), me.min(e));
+                    if st.lazy_now {
+                        // Left bound on the GPU (`UMEM_LAZY_UNBIND`): unbound when its window ends, before its
+                        // chunk range is freed, or replaced by a bind. The CPU view is still mapped here (the
+                        // caller unmaps it after the carve): a sampled range's bytes are hashed now.
+                        st.stale_count += 1;
+                        // (A GPU-only piece has no CPU view to hash: never sampled.)
+                        // SAFETY: `from..to` is still CPU-mapped (`m.cpu`) until `finish_unmap` runs after `carve`.
+                        let sample = (m.cpu && st.stale_count.is_multiple_of(STALE_SAMPLE)).then(|| unsafe { content_hash(from as *const u8, to - from) });
+                        let made = std::time::Instant::now();
+                        st.stale.insert(from, Stale { end: to, chunk: m.chunk, chunk_off: m.chunk_off + (from - ms) as u64, made, sample });
+                        st.stale_age.push_back((made, from));
+                        st.stats.unbinds_left += 1;
+                    } else {
+                        let _q = crate::span!("book queue_bind");
+                        self.queue_bind(st, from, (to - from) as u64, vk::DeviceMemory::null(), 0)?;
+                    }
                 }
             }
             if ms < s {
-                self.insert_mapping(st, ms, (s - ms) as u64, m.block, m.chunk, m.chunk_off, false, m.cpu)?;
+                self.insert_mapping(st, ms, (s - ms) as u64, m.block, m.chunk, m.chunk_off, false, m.cpu, m.gpu)?;
             }
             if me > e {
-                self.insert_mapping(st, e, (me - e) as u64, m.block, m.chunk, m.chunk_off + (e - ms) as u64, false, m.cpu)?;
+                self.insert_mapping(st, e, (me - e) as u64, m.block, m.chunk, m.chunk_off + (e - ms) as u64, false, m.cpu, m.gpu)?;
             }
         }
         // The mappings before `s` ran into what is gone.
-        self.set_runs_before(st, s);
+        if any_gpu {
+            self.set_runs_before(st, s);
+        }
         Ok(removed)
     }
 
@@ -1207,11 +1237,11 @@ impl Memory {
         // Per chunk. Runs across chunks made this walk go back over whole title regions:
         // 154M rewrites for 487k mappings in vk53. `locate_span` looks across chunks only for a view longer than
         // its run (`locate_span`).
-        let mut next = st.maps.get(&at).map(|m| (m.chunk, m.chunk_off, m.run));
+        let mut next = st.maps.get(&at).filter(|m| m.gpu).map(|m| (m.chunk, m.chunk_off, m.run));
         let mut at = at;
         loop {
             let Some((&ms, m)) = st.maps.range(..at).next_back() else { return };
-            if ms + m.len as usize != at {
+            if !m.gpu || ms + m.len as usize != at {
                 return;
             }
             let run = m.len + match next { Some((c, off, r)) if c == m.chunk && off == m.chunk_off + m.len => r, _ => 0 };
@@ -1449,5 +1479,7 @@ mod host_range_tests {
         assert_eq!(st.host.len(), 1, "touching ranges merge");
         assert!(st.in_host(w, 0x30000));
         assert!(!st.in_host(w, 0x30001) && !st.in_host(w - 0x1000, 0x2000));
+        assert!(!st.mapping_uses_gpu(w, 0x30000), "declared host_range skips GPU sparse binds and lookup");
+        assert!(st.mapping_uses_gpu(0x1_0000_0000, 0x10000), "title addresses stay GPU-bound");
     }
 }
