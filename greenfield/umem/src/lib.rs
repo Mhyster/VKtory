@@ -1395,11 +1395,20 @@ impl Memory {
     /// Like `gpu_address_of`, plus how many bytes remain in the mapping.
     #[inline]
     pub fn locate(&self, cpu: usize) -> Option<GpuLocation> {
+        self.locate_with_backing(cpu).map(|(loc, _)| loc)
+    }
+
+    /// [`Self::locate`] and the chunk backing address ([`Self::backing_of`]) from one lock-free
+    /// lookup record, for callers that need both (texture fills: GPU source range + watch backing).
+    #[inline]
+    pub fn locate_with_backing(&self, cpu: usize) -> Option<(GpuLocation, u64)> {
         let d = self.lookup.get(cpu as u64)?;
         let delta = cpu as u64 - d.start;
         let offset = d.buffer_offset + delta;
-        Some(GpuLocation { buffer: <vk::Buffer as vk::Handle>::from_raw(d.buffer), offset,
-            device_address: d.device_base + offset, remaining: d.len - delta })
+        Some((
+            GpuLocation { buffer: <vk::Buffer as vk::Handle>::from_raw(d.buffer), offset, device_address: d.device_base + offset, remaining: d.len - delta },
+            d.backing + delta,
+        ))
     }
 }
 

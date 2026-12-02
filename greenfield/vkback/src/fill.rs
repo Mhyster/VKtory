@@ -86,7 +86,7 @@ const ZERO_BYTES: u64 = 16 << 20;
 /// (`detile_rows.comp`).
 #[derive(Default)]
 pub(crate) struct RunCaches {
-    pub(crate) flat: std::collections::HashMap<RunShape, Option<RunSet>>,
+    pub(crate) flat: std::collections::HashMap<RunShape, Option<std::sync::Arc<RunSet>>>,
     /// Row tables: (device address, runs).
     pub(crate) rows: std::collections::HashMap<RunShape, Option<(u64, u32)>>,
     pub(crate) rows_pipe: vk::Pipeline,
@@ -234,6 +234,7 @@ impl VulkanBackend {
                     }
                     let pieces = rec[0].pieces.clone();
                     let partial = rec[0].partial;
+                    let held: u64 = if partial { pieces.iter().map(|r| r.1).sum() } else { 0 };
                     let ts = crate::tick::Tick::now();
                     let r = self.gpu_fill_submit(rec);
                     for t in temps {
@@ -247,7 +248,6 @@ impl VulkanBackend {
                     self.watch_texture(id, img, &info, pieces);
                     if partial {
                         // Zeros where its memory is not mapped yet: read again as pages come (`TexWatch::partial`).
-                        let held = self.tm.as_ref().map_or(0, |t| t.backing_held(address_of(&info), tiled_of(&info)).iter().map(|r| r.1).sum());
                         let named = self.naming.contains_key(&id);
                         self.texw.partial(id, held, named);
                     }
@@ -324,9 +324,11 @@ impl VulkanBackend {
         if self.detile.0 == vk::Pipeline::null() || info.contents_bytes == 0 {
             return Ok(Prepared::Never);
         }
-        // The umem pieces covering the texture (pool views are separate GPU ranges): (title offset, length, device address).
+        // The umem pieces covering the texture (pool views are separate GPU ranges): (title offset, length, device address),
+        // collected alongside the chunk backing ranges for `texwatch` in one lock-free lookup walk.
         // With `partial_fill_on`, the parts umem does not hold are pieces of the zero buffer (`zero_pieces`).
         let mut pieces = vec![];
+        let mut backing_pieces: Vec<(u64, u64)> = vec![];
         let partial = partial_fill_on();
         let mut gaps = 0u64;
         let tl = crate::tick::Tick::now();
@@ -337,30 +339,39 @@ impl VulkanBackend {
             let mut at = 0u64;
             let mut gap = None;
             while at < tiled_bytes {
-                let Some(l) = tm.locate(address + at).filter(|l| l.remaining != 0 && l.device_address % 4 == 0) else {
-                    if !partial {
-                        gap = Some(at);
-                        break;
+                let got = tm.locate_with_backing(address + at);
+                if let Some((l, b)) = got
+                    && l.remaining != 0
+                {
+                    let len = l.remaining.min(tiled_bytes - at);
+                    match backing_pieces.last_mut() {
+                        Some((s, n)) if *s + *n == b => *n += len,
+                        _ => backing_pieces.push((b, len)),
                     }
-                    // Not mapped: up to the next page (the console's and the guards' 64 KiB), read as zeros.
-                    let next = (((address + at) / crate::texwatch::PAGE + 1) * crate::texwatch::PAGE - address).min(tiled_bytes);
-                    gap.get_or_insert(at);
-                    gaps += next - at;
-                    match pieces.last_mut() {
-                        Some((s, n, ZERO_PIECE)) if *s + *n == at => *n += next - at,
-                        _ => pieces.push((at, next - at, ZERO_PIECE)),
+                    if l.device_address % 4 == 0 {
+                        // Pool views are 64 KiB mappings each, but usually continue on the device: one
+                        // piece then (the runs cached by shape, no runs split and uploaded per piece).
+                        match pieces.last_mut() {
+                            Some((s, n, d)) if *d != ZERO_PIECE && *s + *n == at && *d + *n == l.device_address => *n += len,
+                            _ => pieces.push((at, len, l.device_address)),
+                        }
+                        at += len;
+                        continue;
                     }
-                    at = next;
-                    continue;
-                };
-                let len = l.remaining.min(tiled_bytes - at);
-                // Pool views are 64 KiB mappings each, but usually continue on the device: one
-                // piece then (the runs cached by shape, no runs split and uploaded per piece).
-                match pieces.last_mut() {
-                    Some((s, n, d)) if *d != ZERO_PIECE && *s + *n == at && *d + *n == l.device_address => *n += len,
-                    _ => pieces.push((at, len, l.device_address)),
                 }
-                at += len;
+                if !partial {
+                    gap = Some(at);
+                    break;
+                }
+                // Not mapped (or unaligned): up to the next page (the console's and the guards' 64 KiB), read as zeros.
+                let next = (((address + at) / crate::texwatch::PAGE + 1) * crate::texwatch::PAGE - address).min(tiled_bytes);
+                gap.get_or_insert(at);
+                gaps += next - at;
+                match pieces.last_mut() {
+                    Some((s, n, ZERO_PIECE)) if *s + *n == at => *n += next - at,
+                    _ => pieces.push((at, next - at, ZERO_PIECE)),
+                }
+                at = next;
             }
             // Counted (rule 5): the caller leaves the texture without contents ("title memory unreadable or
             // unchanged"); this names which part of the texture umem does not hold.
@@ -382,8 +393,11 @@ impl VulkanBackend {
                 // by their source's lifetime, srclife.rs). One with any page mapped is read (b1: 399k refills whose
                 // first page was not mapped kept the older fill, many while the rest was being written).
                 let nothing = gaps >= tiled_bytes;
-                if !partial || (refill && nothing) {
+                if !partial {
                     return Ok(Prepared::NotNow(self.tm.as_ref().map_or(vec![], |t| t.backing_held(address, tiled_bytes))));
+                }
+                if refill && nothing {
+                    return Ok(Prepared::NotNow(backing_pieces));
                 }
             }
         }
@@ -419,16 +433,19 @@ impl VulkanBackend {
                     return Ok(Prepared::Never);
                 }
             };
-            // Runs the shader copies word by word, and byte runs (not on 4 bytes: the small levels of 1- and
-            // 2-byte formats, so every such texture with a full chain) that buffer copies take (`byte_runs`).
-            let (words_runs, bytes_runs) = split_runs(runs);
+            // Runs the shader copies word by word (sorted by tiled offset so multi-piece fills can
+            // binary-search overlapping runs in O(log R + K) instead of scanning every run per piece),
+            // and byte runs (not on 4 bytes: the small levels of 1- and 2-byte formats) for buffer copies.
+            let (mut words_runs, bytes_runs) = split_runs(runs);
+            words_runs.sort_unstable_by_key(|r| r[0]);
+            let max_run_len = words_runs.iter().map(|r| r[2]).max().unwrap_or(0);
             let rb = if words_runs.is_empty() {
                 None
             } else {
                 let words: Vec<u32> = words_runs.iter().flat_map(|r| [r[0] as u32, r[1] as u32, r[2] as u32]).collect();
                 Some(self.table_bytes(&words)?)
             };
-            self.runs.flat.insert(shape, Some(RunSet { buf: rb, runs: words_runs, bytes: bytes_runs }));
+            self.runs.flat.insert(shape, Some(std::sync::Arc::new(RunSet { buf: rb, runs: words_runs, max_run_len, bytes: bytes_runs })));
         }
         self.pf("tex: detile runs (cached by shape)", t0);
         // A shape refused before (noted then): no staging for it. (The check sat after the staging, so
@@ -487,11 +504,12 @@ impl VulkanBackend {
             pc[24..28].copy_from_slice(&count.to_le_bytes());
             dispatches.push((self.runs.rows_pipe, pc, count));
             // No byte runs: the row table only takes shapes with every run on 4 bytes.
-            return Ok(self.finish_fill(img, info, address, tiled_bytes, dispatches, vec![], lin_buf, lin_off, lin_len, rec, gaps > 0));
+            return Ok(self.finish_fill(img, info, dispatches, vec![], backing_pieces, lin_buf, lin_off, lin_len, rec, gaps > 0));
         }
         // (A shape refused above, at this call or an earlier one: counted there.)
         let Some(Some(set)) = self.runs.flat.get(&shape) else { return Ok(Prepared::Never) };
-        let (rb_addr, n_all, runs, bytes_runs) = (set.buf.unwrap_or(0), set.runs.len() as u32, &set.runs, set.bytes.clone());
+        let set = std::sync::Arc::clone(set);
+        let (rb_addr, n_all) = (set.buf.unwrap_or(0), set.runs.len() as u32);
         if n_all == 0 {
             // Byte runs only (a texture of the small levels alone).
         } else if let [(0, _, dev_addr)] = pieces[..] {
@@ -502,12 +520,12 @@ impl VulkanBackend {
             pc[24..28].copy_from_slice(&n_all.to_le_bytes());
             dispatches.push((self.detile.0, pc, n_all));
         }
-        let runs = if dispatches.is_empty() { runs.clone() } else { vec![] };
+        let split_multi = dispatches.is_empty() && !set.runs.is_empty();
         // The byte runs as buffer copies from the umem buffer behind each (few: the small levels).
-        let mut byte_copies = Vec::with_capacity(bytes_runs.len());
-        if !bytes_runs.is_empty() {
+        let mut byte_copies = Vec::with_capacity(set.bytes.len());
+        if !set.bytes.is_empty() {
             let Some(tm) = self.tm.as_ref() else { return Ok(Prepared::Never) };
-            for [t, l, n] in bytes_runs {
+            for &[t, l, n] in &set.bytes {
                 // A byte run in a part not mapped (a partial fill): zeros from the zero buffer.
                 if gaps > 0 && tm.locate(address + t).is_none() && tm.locate(address + t + n - 1).is_none() {
                     let Some(z) = self.fill_zeros.as_ref() else { return Ok(Prepared::Never) };
@@ -518,22 +536,16 @@ impl VulkanBackend {
                 let Some(g) = tm.m.locate_span((address + t) as usize, n).filter(|g| g.remaining >= n) else {
                     self.note("texture byte run not in one umem buffer (no GPU fill)", || format!("{address:#x}+{t:#x} len {n} fmt {} {}x{}", info.format, info.width, info.height));
                     // Where its mappings lie can change with the title's next commit.
-                    return Ok(Prepared::NotNow(self.tm.as_ref().map_or(vec![], |t| t.backing_held(address, tiled_bytes))));
+                    return Ok(Prepared::NotNow(backing_pieces));
                 };
                 byte_copies.push((g.buffer, vk::BufferCopy { src_offset: g.offset, dst_offset: lin_off + l, size: n }));
             }
         }
-        for &(start, len, dev_addr) in pieces.iter().filter(|_| !runs.is_empty()) {
+        let mut words: Vec<u32> = Vec::new();
+        for &(start, len, dev_addr) in pieces.iter().filter(|_| split_multi) {
             // Runs inside this piece, split at its edges; offsets made relative to the piece.
-            let end = start + len;
-            let mut words: Vec<u32> = vec![];
-            for r in &runs {
-                let (t0, t1) = (r[0].max(start), (r[0] + r[2]).min(end));
-                if t0 >= t1 {
-                    continue;
-                }
-                words.extend([(t0 - start) as u32, (r[1] + (t0 - r[0])) as u32, (t1 - t0) as u32]);
-            }
+            words.clear();
+            clip_runs_to_piece(&set.runs, set.max_run_len, start, len, &mut words);
             if words.is_empty() {
                 continue;
             }
@@ -547,11 +559,13 @@ impl VulkanBackend {
             let tag = self.serial + 1;
             let rb_addr = match self.run_ring.as_mut().and_then(|(b, r)| r.alloc(bytes, tag).map(|off| (b.ptr, b.addr, off))) {
                 Some((ptr, addr, off)) => {
+                    // SAFETY: `off..off+bytes` was allocated from `run_ring` and is host-visible writable memory.
                     unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr.add(off as usize), words.len() * 4) };
                     addr + off
                 }
                 None => {
                     let rb = self.d.buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER, true)?;
+                    // SAFETY: `rb` was allocated with `bytes` host-visible writable bytes.
                     unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), rb.ptr, words.len() * 4) };
                     let a = rb.addr;
                     temps.push(rb);
@@ -565,12 +579,12 @@ impl VulkanBackend {
             pc[24..28].copy_from_slice(&((words.len() / 3) as u32).to_le_bytes());
             dispatches.push((self.detile.0, pc, (words.len() / 3) as u32));
         }
-        Ok(self.finish_fill(img, info, address, tiled_bytes, dispatches, byte_copies, lin_buf, lin_off, lin_len, rec, gaps > 0))
+        Ok(self.finish_fill(img, info, dispatches, byte_copies, backing_pieces, lin_buf, lin_off, lin_len, rec, gaps > 0))
     }
 
     /// The fill's image copies and write-matching ranges, after its dispatches and byte copies.
     #[allow(clippy::too_many_arguments)]
-    fn finish_fill(&mut self, img: &Img, info: &frame::texture::TextureInfo, address: u64, tiled_bytes: u64, dispatches: Vec<(vk::Pipeline, [u8; 32], u32)>, byte_copies: Vec<(vk::Buffer, vk::BufferCopy)>, lin_buf: vk::Buffer, lin_off: u64, lin_len: u64, rec: &mut Vec<FillWork>, partial: bool) -> Prepared {
+    fn finish_fill(&mut self, img: &Img, info: &frame::texture::TextureInfo, dispatches: Vec<(vk::Pipeline, [u8; 32], u32)>, byte_copies: Vec<(vk::Buffer, vk::BufferCopy)>, pieces: Vec<(u64, u64)>, lin_buf: vk::Buffer, lin_off: u64, lin_len: u64, rec: &mut Vec<FillWork>, partial: bool) -> Prepared {
         let aspect = aspect_of(img.fmt, false);
         let regions: Vec<_> = info
             .subresources
@@ -583,12 +597,6 @@ impl VulkanBackend {
                     .image_extent(vk::Extent3D { width: s.width, height: s.height, depth: s.depth.max(1) })
             })
             .collect();
-        // The write matching's ranges: backing addresses (`TitleMemory::backing_ranges`), which every view of the
-        // same pages shares; the dispatches' device addresses are one per view in sparse-window mode.
-        let tb = crate::tick::Tick::now();
-        // (A partial fill: the parts that are mapped.)
-        let pieces = if partial { self.tm.as_ref().map(|t| t.backing_held(address, tiled_bytes)) } else { self.tm.as_ref().and_then(|t| t.backing_ranges(address, tiled_bytes)) }.unwrap_or_default();
-        self.pf("fill:   of which backing ranges (umem)", tb);
         if !byte_copies.is_empty() {
             self.byte_run_fills.0 += 1;
             self.byte_run_fills.1 += byte_copies.len() as u64;
@@ -871,12 +879,31 @@ impl DetileCmds for dev::Dev {
 }
 
 /// The detile runs of a texture shape: the GPU buffer of the word runs (`None` without any), the word
-/// runs (tiled offset, linear offset, length; all on 4 bytes) and the byte runs.
+/// runs sorted by tiled offset (`r[0]`, all on 4 bytes) with their maximum length for O(log R + K)
+/// piece clipping, and the byte runs.
 pub(crate) struct RunSet {
     /// The word runs' device address (`table_bytes`).
     buf: Option<u64>,
     runs: Vec<[u64; 3]>,
+    max_run_len: u64,
     bytes: Vec<[u64; 3]>,
+}
+
+/// Clips tiled-offset-sorted `runs` (with maximum run length `max_run_len`) to `[start, start + len)`
+/// and appends `[tiled_off - start, linear_off, clipped_len]` triplets to `out`.
+fn clip_runs_to_piece(runs: &[[u64; 3]], max_run_len: u64, start: u64, len: u64, out: &mut Vec<u32>) {
+    let end = start.saturating_add(len);
+    let lo_key = start.saturating_sub(max_run_len);
+    let lo = runs.partition_point(|r| r[0] < lo_key);
+    for r in &runs[lo..] {
+        if r[0] >= end {
+            break;
+        }
+        let (t0, t1) = (r[0].max(start), (r[0] + r[2]).min(end));
+        if t0 < t1 {
+            out.extend_from_slice(&[(t0 - start) as u32, (r[1] + (t0 - r[0])) as u32, (t1 - t0) as u32]);
+        }
+    }
 }
 
 /// Splits detile runs into word runs (offsets and length on 4 bytes, for detile.comp) and byte runs.
@@ -935,6 +962,36 @@ mod tests {
             // No word a word run writes holds a byte of a byte run.
             let word_cover: std::collections::HashSet<u64> = words.iter().flat_map(|r| (r[1] / 4)..(r[1] + r[2]) / 4).collect();
             assert!(bytes.iter().all(|r| (r[1]..r[1] + r[2]).all(|b| !word_cover.contains(&(b / 4)))));
+        }
+    }
+
+    #[test]
+    fn clip_runs_to_piece_matches_linear_scan_across_boundaries() {
+        let desc = ResourceDesc { dimension: 3, alignment: 0, width: 512, height: 512, depth_or_array: 1, mips: 0, format: 49, samples: 1, quality: 0, layout: 0x105, flags: 0 };
+        let info = TextureInfo::build(TexKey::Object(1), desc, Some(0x10000), None, 0).unwrap();
+        let frame::texture::Source::TitleMemory { tiled_bytes, .. } = info.source else { panic!() };
+        let (mut runs, _) = split_runs(info.detile_runs().unwrap());
+        // Include a wide boundary-straddling synthetic run alongside real detile runs.
+        runs.push([64 * 1024 - 16, 0x1_0000, 128]);
+        runs.sort_unstable_by_key(|r| r[0]);
+        let max_len = runs.iter().map(|r| r[2]).max().unwrap_or(0);
+
+        let mut fast = Vec::new();
+        let mut at = 0u64;
+        while at < tiled_bytes {
+            let len = (64 * 1024).min(tiled_bytes - at);
+            fast.clear();
+            clip_runs_to_piece(&runs, max_len, at, len, &mut fast);
+            let mut slow = Vec::new();
+            let end = at + len;
+            for r in &runs {
+                let (t0, t1) = (r[0].max(at), (r[0] + r[2]).min(end));
+                if t0 < t1 {
+                    slow.extend_from_slice(&[(t0 - at) as u32, (r[1] + (t0 - r[0])) as u32, (t1 - t0) as u32]);
+                }
+            }
+            assert_eq!(fast, slow, "mismatch at piece {at:#x}+{len:#x}");
+            at += len;
         }
     }
 

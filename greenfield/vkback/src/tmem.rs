@@ -123,6 +123,11 @@ impl TitleMemory {
         self.m.locate(addr as usize)
     }
 
+    /// [`Self::locate`] and the chunk backing address from a single umem lookup.
+    pub fn locate_with_backing(&self, addr: u64) -> Option<(umem::GpuLocation, u64)> {
+        self.m.locate_with_backing(addr as usize)
+    }
+
     /// `locate` for a range of `len` bytes: `remaining` reaches as far as the range stays one GPU range
     /// (`Memory::span_of`: the sparse window, or the mappings that follow in the same buffer object). Pool views are
     /// mapped 64 KiB at a time, so `locate`'s mapping ends long before the bytes behind it stop being the title's next bytes; a buffer view bound with that length
