@@ -118,34 +118,22 @@ impl VulkanBackend {
         Ok(self.fill_zeros.as_ref().map(|b| (b.buf, b.addr)).unwrap())
     }
 
-    /// Zeroes a compressed image by copying from the zero buffer: `vkCmdClearColorImage` rejects
-    /// compressed formats (VUID-vkCmdClearColorImage-image-00007). Each mip goes in bands of whole
-    /// block rows that fit the zero buffer, every band reading it from its start.
-    pub(crate) fn clear_compressed(&mut self, image: vk::Image, desc: &frame::d3d::ResourceDesc, mips: u32, layers: u32) -> Result<(), String> {
-        let (zero, _) = self.zeros()?;
-        let (w, h) = (desc.width as u32, desc.height.max(1));
-        let deep = desc.dimension == 4;
-        let depth = if deep { u32::from(desc.depth_or_array.max(1)) } else { 1 };
-        let block_bytes = u64::from(frame::tiling::format(desc.format).map_or(16, |f| f.bytes));
-        let mut regions = Vec::new();
-        for m in 0..mips {
-            let (mw, mh, md) = ((w >> m).max(1), (h >> m).max(1), (depth >> m).max(1));
-            // Texel rows per band: whole 4-row blocks whose bytes fit the zero buffer.
-            let band = (ZERO_BYTES / (u64::from(mw.div_ceil(4)) * block_bytes)).max(1) as u32 * 4;
-            let (layer_n, slices) = if deep { (1, md) } else { (layers, 1) };
-            for l in 0..layer_n {
-                let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(m).base_array_layer(l).layer_count(1);
-                for z in 0..slices {
-                    let mut y = 0;
-                    while y < mh {
-                        let bh = band.min(mh - y);
-                        regions.push(vk::BufferImageCopy::default().image_subresource(sub).image_offset(vk::Offset3D { x: 0, y: y as i32, z: z as i32 }).image_extent(vk::Extent3D { width: mw, height: bh, depth: 1 }));
-                        y += bh;
-                    }
-                }
-            }
+    /// Zeroes `mips` levels starting at image-relative `first_mip` of a compressed image whose
+    /// level 0 corresponds to console level `base`, by copying from the zero buffer:
+    /// `vkCmdClearColorImage` rejects compressed formats (VUID-vkCmdClearColorImage-image-00007).
+    /// Each mip goes in bands of whole block rows that fit the zero buffer, every band reading it
+    /// from its start.
+    pub(crate) fn clear_compressed(&mut self, image: vk::Image, desc: &frame::d3d::ResourceDesc, base: u32, first_mip: u32, mips: u32, layers: u32) -> Result<(), String> {
+        let regions = clear_compressed_regions(desc, base, first_mip, mips, layers);
+        if regions.is_empty() {
+            return Ok(());
         }
-        self.record_setup(|d, cb| unsafe { d.dev.cmd_copy_buffer_to_image(cb, zero, image, vk::ImageLayout::GENERAL, &regions) })
+        let (zero, _) = self.zeros()?;
+        self.record_setup(|d, cb| {
+            // SAFETY: `zero` is `ZERO_BYTES` bytes long, `image` is in GENERAL layout, and every
+            // region in `regions` fits both `zero` and the `base`-shifted mip extents of `image`.
+            unsafe { d.dev.cmd_copy_buffer_to_image(cb, zero, image, vk::ImageLayout::GENERAL, &regions) }
+        })
     }
 
     /// `pieces` with the parts not mapped (`ZERO_PIECE`) as pieces of the zero buffer, at most `ZERO_BYTES` each
@@ -201,9 +189,24 @@ impl VulkanBackend {
                     // reads them until one that starts lower fills them (`hold_lower`).
                     let from = info.hold_from(self.held_from.get(&id).copied().unwrap_or(0));
                     if from > img.base {
-                        let (image, fmt) = (img.image, img.fmt);
-                        let range = vk::ImageSubresourceRange::default().aspect_mask(aspect_of(fmt, true)).level_count((from - img.base).min(img.mips)).layer_count(vk::REMAINING_ARRAY_LAYERS);
-                        self.record_setup(|d, cb| unsafe { d.dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]) })?;
+                        let clear_mips = (from - img.base).min(img.mips);
+                        if crate::fmt::is_bc(img.fmt) {
+                            self.clear_compressed(img.image, &img.desc, img.base, 0, clear_mips, img.layers)?;
+                        } else {
+                            let (image, fmt, is_depth) = (img.image, img.fmt, img.depth);
+                            let range = vk::ImageSubresourceRange::default().aspect_mask(aspect_of(fmt, true)).level_count(clear_mips).layer_count(vk::REMAINING_ARRAY_LAYERS);
+                            self.record_setup(|d, cb| {
+                                // SAFETY: `image` is in GENERAL layout and `range` covers `0..clear_mips` within
+                                // `img.mips`, using the clear command matching the format class.
+                                unsafe {
+                                    if is_depth {
+                                        d.dev.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue::default(), &[range]);
+                                    } else {
+                                        d.dev.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[range]);
+                                    }
+                                }
+                            })?;
+                        }
                     }
                     let mut temps = vec![];
                     let mut rec = vec![];
@@ -900,8 +903,51 @@ fn row_words(info: &frame::texture::TextureInfo) -> Option<(Vec<u32>, u32)> {
 }
 
 
+/// Builds `VkBufferImageCopy` regions to zero-fill `mips` image levels starting at image-relative
+/// `first_mip` of a compressed image whose level 0 corresponds to console level `base`.
+pub(crate) fn clear_compressed_regions(
+    desc: &frame::d3d::ResourceDesc,
+    base: u32,
+    first_mip: u32,
+    mips: u32,
+    layers: u32,
+) -> Vec<vk::BufferImageCopy> {
+    let (w, h) = (desc.width as u32, desc.height.max(1));
+    let deep = desc.dimension == 4;
+    let depth = if deep { u32::from(desc.depth_or_array.max(1)) } else { 1 };
+    let block_bytes = u64::from(frame::tiling::format(desc.format).map_or(16, |f| f.bytes));
+    let mut regions = Vec::new();
+    for m in first_mip..first_mip.saturating_add(mips) {
+        let level = base.saturating_add(m);
+        let mw = w.checked_shr(level).unwrap_or(0).max(1);
+        let mh = h.checked_shr(level).unwrap_or(0).max(1);
+        let md = depth.checked_shr(level).unwrap_or(0).max(1);
+        // Texel rows per band: whole 4-row blocks whose bytes fit the zero buffer.
+        let band = (ZERO_BYTES / (u64::from(mw.div_ceil(4)) * block_bytes)).max(1) as u32 * 4;
+        let (layer_n, slices) = if deep { (1, md) } else { (layers, 1) };
+        for l in 0..layer_n {
+            let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(m).base_array_layer(l).layer_count(1);
+            for z in 0..slices {
+                let mut y = 0;
+                while y < mh {
+                    let bh = band.min(mh - y);
+                    regions.push(
+                        vk::BufferImageCopy::default()
+                            .image_subresource(sub)
+                            .image_offset(vk::Offset3D { x: 0, y: y as i32, z: z as i32 })
+                            .image_extent(vk::Extent3D { width: mw, height: bh, depth: 1 }),
+                    );
+                    y += bh;
+                }
+            }
+        }
+    }
+    regions
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{clear_compressed_regions, ZERO_BYTES};
     use super::*;
     use frame::d3d::ResourceDesc;
     use frame::texture::{TexKey, TextureInfo};
@@ -1031,5 +1077,49 @@ mod tests {
         }
         assert_eq!(checked, 8);
         assert!(rows_checked >= 2, "only {rows_checked} shapes took the row table");
+    }
+
+    #[test]
+    fn clear_compressed_regions_shifts_extents_by_base_and_fits_zero_buffer() {
+        // 2048x1024 BC7 texture (DXGI 98, 16 B/block) created with base = 8 (image level 0 is 8x4, 4 mips: 8x4, 4x2, 2x1, 1x1).
+        let desc = frame::d3d::ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 2048,
+            height: 1024,
+            depth_or_array: 1,
+            mips: 12,
+            format: 98,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let regions = clear_compressed_regions(&desc, 8, 0, 4, 1);
+        let got: Vec<(u32, u32, u32)> = regions.iter().map(|r| (r.image_subresource.mip_level, r.image_extent.width, r.image_extent.height)).collect();
+        assert_eq!(got, vec![(0, 8, 4), (1, 4, 2), (2, 2, 1), (3, 1, 1)]);
+
+        // Partial prefix clear (from = 9, base = 8 => clear_mips = 1) covers only image mip 0 (8x4).
+        let prefix = clear_compressed_regions(&desc, 8, 0, 1, 1);
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix[0].image_subresource.mip_level, 0);
+        assert_eq!((prefix[0].image_extent.width, prefix[0].image_extent.height), (8, 4));
+
+        // Empty range yields no copy regions.
+        assert!(clear_compressed_regions(&desc, 8, 0, 0, 1).is_empty());
+
+        // Large mip (8192x8192 BC7 = 64 MiB > 16 MiB ZERO_BYTES) splits into 4-row-aligned bands fitting within ZERO_BYTES.
+        let big = frame::d3d::ResourceDesc { width: 8192, height: 8192, mips: 1, ..desc };
+        let bands = clear_compressed_regions(&big, 0, 0, 1, 1);
+        assert!(bands.len() > 1, "8192x8192 BC7 (64 MiB) must split across ZERO_BYTES bands");
+        let mut covered = 0u32;
+        for r in &bands {
+            assert_eq!(r.image_offset.y as u32, covered);
+            assert_eq!(r.image_offset.y % 4, 0);
+            let bytes = u64::from(r.image_extent.width.div_ceil(4)) * u64::from(r.image_extent.height.div_ceil(4)) * 16;
+            assert!(bytes <= ZERO_BYTES, "band {bytes} > ZERO_BYTES {ZERO_BYTES}");
+            covered += r.image_extent.height;
+        }
+        assert_eq!(covered, 8192);
     }
 }
