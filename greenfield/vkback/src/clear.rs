@@ -96,6 +96,23 @@ pub(crate) fn clip(rects: &[frame::d3d::Rect], extent: vk::Extent2D) -> Option<V
     )
 }
 
+/// Whether a whole-subresource colour clear must run through dynamic rendering (`LoadOp::CLEAR` on
+/// the typed `attach_view`) instead of `vkCmdClearColorImage`:
+/// - `view_fmt != img_fmt`: `vkCmdClearColorImage` operates on the `VkImage` format (not a view);
+///   all `*_TYPELESS` colour targets map to `*_UINT` in `fmt::dxgi`, so passing a float clear value
+///   for an `UNORM`/`SFLOAT`/`SRGB` RTV interprets float bits as uint32 (`0x3F800000 & 0xFF == 0` ->
+///   black) and skips linear-to-sRGB conversion (`vkd3d-proton` `command.c:15696-15710`,
+///   `command.c:4290-4335`).
+/// - Partial 3D W-slice range (`dim == 4`): `vkCmdClearColorImage` on a 3D image clears the entire
+///   mip (`command.c:17018-17026`).
+/// - Multisampled image (`samples > 1`): `VUID-vkCmdClearColorImage-image-00007` forbids
+///   `vkCmdClearColorImage` on `samples > 1`.
+pub(crate) fn needs_attachment_clear(img_fmt: vk::Format, view_fmt: vk::Format, dim: u32, layer: u32, layers: u32, mip_depth: u32, samples: u32) -> bool {
+    (view_fmt != vk::Format::UNDEFINED && view_fmt != img_fmt)
+        || (dim == 4 && (layer != 0 || layers < mip_depth.max(1)))
+        || samples > 1
+}
+
 impl crate::VulkanBackend {
     /// ClearRenderTargetView.
     pub(crate) fn clear_color(&mut self, t: TargetRef, color: [f32; 4], rects: &[frame::d3d::Rect]) {
@@ -109,15 +126,16 @@ impl crate::VulkanBackend {
             self.fail("clear of a target without image", || format!("{:#x}", t.resource));
             return;
         };
-        let (image, dim) = (img.image, img.desc.dimension);
-        // The view's subresources only, as ClearRenderTargetView clears them (3D: the image's
-        // own layer count is 1, so the whole mip); the value as the view's format takes it.
+        let (image, dim, img_fmt, depth_or_array, samples) = (img.image, img.desc.dimension, img.fmt, u32::from(img.desc.depth_or_array), img.desc.samples);
+        // The view's subresources only, as ClearRenderTargetView clears them; the value as the
+        // view's format takes it.
         let sub = self.target_sub(&t);
-        let (mip, layer, layers) = match sub {
-            Ok((_, _, m, l, n, ..)) if dim != 4 => (m, l, n),
-            Ok((_, _, m, ..)) => (m, 0, 1),
+        let (mip, view_layer, view_layers) = match sub {
+            Ok((_, _, m, l, n, ..)) => (m, l, n),
             Err(_) => (0, 0, 1),
         };
+        let (layer, layers) = if dim != 4 { (view_layer, view_layers) } else { (0, 1) };
+        let mip_depth = (depth_or_array.max(1) >> mip).max(1);
         let view_fmt = sub.as_ref().map_or(vk::Format::UNDEFINED, |s| s.1);
         // The value as vkd3d-proton converts it for the view's format. `clear_convert` off
         // (VKB_CLEAR_CONVERT=0) passes the float bits as before, for A/B runs.
@@ -129,7 +147,15 @@ impl crate::VulkanBackend {
             self.sync_op(|| format!("clear rtv rects {:#x}", t.resource));
             return;
         }
+        if needs_attachment_clear(img_fmt, view_fmt, dim, view_layer, view_layers, mip_depth, samples)
+            && self.clear_full_attachment(cb, &t, vk::ImageAspectFlags::COLOR, vk::ClearValue { color: c }, false)
+        {
+            self.dirty = true;
+            self.sync_op(|| format!("clear rtv att {:#x}", t.resource));
+            return;
+        }
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(layers);
+        // SAFETY: `cb` is recording, `image` is live in GENERAL layout, `range` is within its subresources.
         unsafe { self.vk.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &c, &[range]) };
         self.dirty = true;
         self.sync_op(|| format!("clear rtv {:#x}", t.resource));
@@ -147,13 +173,18 @@ impl crate::VulkanBackend {
             self.fail("clear of a target without image", || format!("{:#x}", t.resource));
             return;
         };
-        let (image, stencil_fmt) = (img.image, fmt::has_stencil(img.fmt));
+        let (image, stencil_fmt, samples) = (img.image, fmt::has_stencil(img.fmt), img.desc.samples);
         let mut aspect = vk::ImageAspectFlags::empty();
         if flags & 1 != 0 {
             aspect |= vk::ImageAspectFlags::DEPTH;
         }
         if flags & 2 != 0 && stencil_fmt {
             aspect |= vk::ImageAspectFlags::STENCIL;
+        }
+        if aspect.is_empty() {
+            // Stencil-only clear on a depth-only image (or flags == 0): nothing to clear; calling
+            // vkCmdClearDepthStencilImage with aspectMask == 0 violates VUID-vkCmdClearDepthStencilImage-aspectMask-02824.
+            return;
         }
         let sub = self.target_sub(&t);
         let (mip, layer, layers) = sub.as_ref().map_or((0, 0, 1), |&(_, _, m, l, n, ..)| (m, l, n));
@@ -165,10 +196,57 @@ impl crate::VulkanBackend {
             self.sync_op(|| format!("clear dsv rects {:#x}", t.resource));
             return;
         }
+        if samples > 1
+            && self.clear_full_attachment(cb, &t, aspect, vk::ClearValue { depth_stencil: c }, stencil_fmt)
+        {
+            self.dirty = true;
+            self.sync_op(|| format!("clear dsv att {:#x}", t.resource));
+            return;
+        }
         let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).base_mip_level(mip).level_count(1).base_array_layer(layer).layer_count(layers);
+        // SAFETY: `cb` is recording, `image` is live in GENERAL layout, `aspect` is non-empty and valid for `img.fmt`.
         unsafe { self.vk.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &c, &[range]) };
         self.dirty = true;
         self.sync_op(|| format!("clear dsv {:#x}", t.resource));
+    }
+
+    /// Clears the whole view of target `t` via dynamic rendering `LoadOp::CLEAR` on its typed
+    /// `attach_view` (`vkd3d-proton` `command.c:4290-4335`). Used when `vkCmdClearColorImage` /
+    /// `vkCmdClearDepthStencilImage` cannot represent the clear (typeless/format-cast/sRGB view
+    /// differing from `img.fmt`, 3D W-slice subset, or MSAA target). Whether it could.
+    fn clear_full_attachment(&mut self, cb: vk::CommandBuffer, t: &frame::backend::TargetRef, aspect: vk::ImageAspectFlags, value: vk::ClearValue, stencil_too: bool) -> bool {
+        let (view, ext, layers) = match self.attach_view(t) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let layers = if layers == u32::MAX { 1 } else { layers.max(1) };
+        self.end_pass(cb);
+        let mk = |clear: bool| {
+            vk::RenderingAttachmentInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::GENERAL)
+                .load_op(if clear { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD })
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(value)
+        };
+        let color_att = [mk(true)];
+        let depth_att = mk(aspect.contains(vk::ImageAspectFlags::DEPTH));
+        let stencil_att = mk(aspect.contains(vk::ImageAspectFlags::STENCIL));
+        let mut ri = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: ext }).layer_count(layers);
+        if aspect.contains(vk::ImageAspectFlags::COLOR) {
+            ri = ri.color_attachments(&color_att);
+        } else {
+            ri = ri.depth_attachment(&depth_att);
+            if stencil_too {
+                ri = ri.stencil_attachment(&stencil_att);
+            }
+        }
+        // SAFETY: `cb` is recording outside any render pass (`end_pass` above) and `view` is a live attachment view from `attach_view`.
+        unsafe {
+            self.vk.cmd_begin_rendering(cb, &ri);
+            self.vk.cmd_end_rendering(cb);
+        }
+        true
     }
 
     /// Clears `rects` of target `t` (its view's subresource, every layer of it) with
@@ -245,5 +323,22 @@ mod tests {
         assert!(clip(&[Rect { left: -5, top: 0, right: 200, bottom: 50 }], ext).is_none());
         let r = clip(&[Rect { left: 10, top: -3, right: 120, bottom: 20 }, Rect { left: 30, top: 30, right: 30, bottom: 40 }], ext).unwrap();
         assert_eq!(r, vec![vk::Rect2D { offset: vk::Offset2D { x: 10, y: 0 }, extent: vk::Extent2D { width: 90, height: 20 } }]);
+    }
+
+    #[test]
+    fn format_cast_3d_subset_and_msaa_route_through_attachment_clear() {
+        // Matching 2D single-sample format uses direct vkCmdClearColorImage.
+        assert!(!needs_attachment_clear(vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM, 3, 0, 1, 1, 1));
+        assert!(!needs_attachment_clear(vk::Format::R8G8B8A8_UINT, vk::Format::UNDEFINED, 3, 0, 1, 1, 1));
+        // Typeless target (stored as *_UINT by fmt::dxgi) cleared via UNORM/SFLOAT/SRGB RTV must use LoadOp::CLEAR.
+        assert!(needs_attachment_clear(vk::Format::R8G8B8A8_UINT, vk::Format::R8G8B8A8_UNORM, 3, 0, 1, 1, 1));
+        assert!(needs_attachment_clear(vk::Format::R16G16B16A16_UINT, vk::Format::R16G16B16A16_SFLOAT, 3, 0, 1, 1, 1));
+        assert!(needs_attachment_clear(vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB, 3, 0, 1, 1, 1));
+        // 3D target: full mip depth can use direct clear; a slice subset must use attachment clear.
+        assert!(!needs_attachment_clear(vk::Format::R16G16B16A16_SFLOAT, vk::Format::R16G16B16A16_SFLOAT, 4, 0, 8, 8, 1));
+        assert!(needs_attachment_clear(vk::Format::R16G16B16A16_SFLOAT, vk::Format::R16G16B16A16_SFLOAT, 4, 2, 4, 8, 1));
+        assert!(needs_attachment_clear(vk::Format::R16G16B16A16_SFLOAT, vk::Format::R16G16B16A16_SFLOAT, 4, 0, 4, 8, 1));
+        // MSAA target must use attachment clear (VUID-vkCmdClearColorImage-image-00007).
+        assert!(needs_attachment_clear(vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_UNORM, 3, 0, 1, 1, 4));
     }
 }
