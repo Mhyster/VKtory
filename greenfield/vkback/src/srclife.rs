@@ -28,7 +28,9 @@ pub(crate) const GONE_MS: u64 = 6000;
 pub(crate) const GAP_PAGES_MAX: usize = 1 << 20;
 
 /// Copies looked at per present (the table is walked in parts, as victory-gpu's sweep does: `PART`).
-const PART: usize = 4096;
+/// At 512 per present, a 2,200-texture world is swept every ~4-5 presents (~150 ms vs `GONE_MS` = 6 s),
+/// cutting per-present sweep overhead ~8x while keeping eviction latency well within `GONE_MS`.
+const PART: usize = 512;
 
 // Both were A/B switches, removed in the merge (rule 28): `VKB_TEXTURE_SPILL` (off: refused past the VRAM line;
 // the user's rule that the console never refuses a texture, 2026-11-29, decides it: refusal left slots black)
@@ -121,12 +123,13 @@ impl VulkanBackend {
         self.d.mem.memory_types.get(ty as usize).is_some_and(|t| t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
     }
 
-    /// The title address of the first byte of copy `id`'s source, if it is a placed texture filled from title memory.
-    fn source_of(&self, id: u64) -> Option<u64> {
-        match self.tex_keys.get(&id)?.0 {
-            frame::texture::TexKey::Placed { address, .. } if address != 0 => Some(address),
-            _ => None,
-        }
+    /// Whether any 64 KiB page of `[address, address + bytes)` is mapped (umem holds it).
+    /// Fast-paths page 0 (`address`) in one lock-free lookup; scans subsequent pages only when
+    /// page 0 is unmapped so partially-mapped live textures (kept by `fill.rs`'s partial-fill
+    /// path) are not evicted and permanently nulled as gone.
+    fn source_mapped_range(&self, address: u64, bytes: u64) -> bool {
+        let Some(t) = self.tm.as_ref() else { return true };
+        any_mapped_in_range(address, bytes, |a| t.locate(a).is_some())
     }
 
     /// Whether the first page of title memory at `address` is mapped (umem holds it).
@@ -134,20 +137,41 @@ impl VulkanBackend {
         self.tm.as_ref().is_none_or(|t| t.locate(address).is_some())
     }
 
-    /// At each present: a part of the copies filled from title memory is looked at; a copy whose first page has
-    /// been unmapped for `GONE_MS` goes, named or not.
+    /// The source byte range length for live texture copy `id` (exact `tiled_bytes` when recorded
+    /// by `fill.rs`, otherwise the approximate image byte size).
+    fn source_bytes(&self, id: u64) -> u64 {
+        self.fill_info
+            .get(&id)
+            .and_then(|i| i.tiled_bytes)
+            .or_else(|| self.images.get(&id).map(img_bytes))
+            .unwrap_or(0)
+    }
+
+    /// At each present: a part of the copies filled from title memory is looked at; a copy whose
+    /// title memory has been completely unmapped for `GONE_MS` goes, named or not.
     pub(crate) fn source_sweep(&mut self) {
         if self.tm.is_none() || self.tex_keys.is_empty() {
             return;
         }
         let t0 = crate::tick::Tick::now();
         let now = Instant::now();
-        let ids: Vec<u64> = self.tex_keys.range(self.life.walk_from..).take(PART).map(|(&id, _)| id).collect();
-        self.life.walk_from = if ids.len() == PART { ids[PART - 1] + 1 } else { 0 };
+        let mut last_id = None;
+        let mut count = 0usize;
+        let mut check: Vec<(u64, u64)> = Vec::new();
+        for (&id, k) in self.tex_keys.range(self.life.walk_from..).take(PART) {
+            last_id = Some(id);
+            count += 1;
+            if let frame::texture::TexKey::Placed { address, .. } = k.0
+                && address != 0
+            {
+                check.push((id, address));
+            }
+        }
+        self.life.walk_from = if count == PART { last_id.map_or(0, |id| id.wrapping_add(1)) } else { 0 };
         let mut go = vec![];
-        for id in ids {
-            let Some(address) = self.source_of(id) else { continue };
-            if self.source_mapped(address) {
+        for (id, address) in check {
+            let bytes = self.source_bytes(id);
+            if self.source_mapped_range(address, bytes) {
                 self.life.gone.remove(&id);
                 continue;
             }
@@ -156,10 +180,16 @@ impl VulkanBackend {
                 go.push(id);
             }
         }
+        let freed_any = !go.is_empty();
         for id in go {
             self.free_gone(id);
         }
-        self.life.gone.retain(|id, _| self.images.contains_key(id));
+        if freed_any {
+            self.texw.publish();
+        }
+        if !self.life.gone.is_empty() {
+            self.life.gone.retain(|id, _| self.images.contains_key(id));
+        }
         self.pf("tex: source sweep (copies whose memory went)", t0);
     }
 
@@ -190,7 +220,6 @@ impl VulkanBackend {
         let views = self.take_views(img.image);
         self.retire_image(img, views, "image let go (source gone) while descriptors show it");
         self.texw.remove(id);
-        self.texw.publish();
         self.tex_keys.remove(&id);
         self.fill_info.remove(&id);
         self.img_slots.remove(&id);
@@ -206,8 +235,8 @@ impl VulkanBackend {
     /// Whether lazy texture `id` (let go or refused) still has its source gone: then a slot that names it stays null
     /// and is tried again later, rather than a copy made of zeros.
     pub(crate) fn lazy_source_gone(&mut self, id: u64) -> bool {
-        let Some(&(_, frame::texture::TexKey::Placed { address, .. })) = self.lazy.get(&id) else { return false };
-        let gone = address != 0 && !self.source_mapped(address);
+        let Some(&(desc, frame::texture::TexKey::Placed { address, .. })) = self.lazy.get(&id) else { return false };
+        let gone = address != 0 && !self.source_mapped_range(address, desc_approx_bytes(&desc));
         self.life.still_gone += u64::from(gone);
         gone
     }
@@ -263,5 +292,69 @@ impl VulkanBackend {
             l.gtt.len(), gtt_b >> 20, l.spilled, l.refused_both, b >> 20, named_b >> 20, l.freed.0, l.freed.1, l.freed.2 >> 20, l.slots_nulled, l.still_gone,
             secs[0], now[0], secs[1], now[1], secs[2], now[2], self.texw.partial_fills, self.texw.partial_skipped
         ) + &parity
+    }
+}
+
+/// Whether any 64 KiB page of `[address, address + bytes)` is mapped (`is_mapped`).
+/// Fast-paths page 0 (`address`) in one lookup; scans subsequent 64 KiB pages only when page 0 is
+/// unmapped, matching `fill.rs`'s partial-fill liveness rule (`gaps < tiled_bytes`).
+pub(crate) fn any_mapped_in_range(address: u64, bytes: u64, is_mapped: impl Fn(u64) -> bool) -> bool {
+    if is_mapped(address) {
+        return true;
+    }
+    const PAGE: u64 = crate::texwatch::PAGE;
+    let end = address.saturating_add(bytes);
+    let mut p = (address / PAGE + 1).saturating_mul(PAGE);
+    while p < end {
+        if is_mapped(p) {
+            return true;
+        }
+        let Some(next) = p.checked_add(PAGE) else { break };
+        p = next;
+    }
+    false
+}
+
+/// Approximate byte size of a texture from its `ResourceDesc` (for lazy textures whose `Img` and
+/// `fill_info` were already dropped when evicted).
+fn desc_approx_bytes(d: &frame::d3d::ResourceDesc) -> u64 {
+    let (fmt, bpp) = crate::fmt::dxgi(d.format, false).unwrap_or((vk::Format::UNDEFINED, 4));
+    let side = |v: u64| if crate::fmt::is_bc(fmt) { v.max(1).div_ceil(4) } else { v.max(1) };
+    let b = side(d.width) * side(u64::from(d.height)) * u64::from(d.depth_or_array.max(1)) * u64::from(bpp.max(1)) * u64::from(d.samples.max(1));
+    if d.mips > 1 { b * 4 / 3 } else { b }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: u64 = crate::texwatch::PAGE;
+
+    #[test]
+    fn any_mapped_checks_page_zero_first_and_keeps_partially_mapped_ranges() {
+        let calls = std::cell::Cell::new(0usize);
+        // Page 0 mapped: stops after 1 lookup regardless of range size.
+        assert!(any_mapped_in_range(0x10_0000, 16 * PAGE, |a| {
+            calls.set(calls.get() + 1);
+            a == 0x10_0000
+        }));
+        assert_eq!(calls.get(), 1);
+
+        // Page 0 unmapped, tail page mapped: still considered mapped.
+        calls.set(0);
+        assert!(any_mapped_in_range(0x10_0000, 4 * PAGE, |a| {
+            calls.set(calls.get() + 1);
+            a == 0x13_0000
+        }));
+        assert_eq!(calls.get(), 4);
+
+        // Non-page-aligned start spanning 2 pages with only the 2nd page mapped.
+        assert!(any_mapped_in_range(0x10_8000, PAGE, |a| a == 0x11_0000));
+
+        // All pages unmapped -> false.
+        assert!(!any_mapped_in_range(0x10_0000, 4 * PAGE, |_| false));
+
+        // Zero-length range checks page 0 only.
+        assert!(!any_mapped_in_range(0x10_0000, 0, |a| a == 0x11_0000));
     }
 }
