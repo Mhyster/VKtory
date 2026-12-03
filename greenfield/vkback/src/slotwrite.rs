@@ -159,6 +159,24 @@ impl VulkanBackend {
         self.write_slot_uncounted_at(addr, None, words, resolved);
     }
 
+    /// Whether primary-heap slot `index` currently holds a non-null descriptor or side-table
+    /// state (image, read hook, or buffer stride) that must be cleared when it becomes non-view.
+    #[inline]
+    pub(crate) fn slot_is_live(&self, index: u32) -> bool {
+        u64::from(index) >= SLOT_STRIDES_COUNT
+            || self.slot_flags.has(index, slotcache::FLAG_HOOK | slotcache::FLAG_IMAGE | slotcache::FLAG_BUFFER)
+            || self.aside.borrow().is_dirty(index)
+    }
+
+    /// Resets and nulls a primary-heap slot whose words are no longer a view (`words[0] != VIEW_TAG`).
+    pub(crate) fn clear_non_view_slot(&mut self, addr: u64, index: u32) {
+        if self.precise && !self.direct && self.epoch_reads.contains(&addr) {
+            self.conflict = true;
+        }
+        self.slot_reset(index);
+        self.write_null_slot(index);
+    }
+
     pub(crate) fn write_slot_uncounted_at(&mut self, addr: u64, known_index: Option<u32>, words: [u32; 3], resolved: ResolvedRef<'_>) {
         if crate::tlcap::on() {
             crate::tlcap::write_start(addr, &resolved);
@@ -168,19 +186,23 @@ impl VulkanBackend {
         }
         let mut body = || -> Exit {
         let ResolvedRef::View(view) = resolved else {
-            self.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
             // As D3D12: a slot that names no view (any more) reads as null, not as the view it
-            // held before.
+            // held before. Skip resetting and rewriting an already-null slot (e.g. repeated Stale reads).
             if matches!(resolved, ResolvedRef::NotAView(_) | ResolvedRef::Stale)
                 && let Some(index) = known_index.or_else(|| self.slot_index(addr))
             {
-                // What a view write resets first (below), so the slot is null in every part:
-                // as victory-gpu's `HostHeap::make_at` with no view kept (`null_for`, then
-                // `twin_made(index, false)`, `keep(index, None)`). Until 2026-11-27 this path
-                // left the slot's twin and stride entries, so a nulled slot that had shown a
-                // depth texture's twin still marked the twin written at every read.
-                self.slot_reset(index);
-                self.write_null_slot(index);
+                if self.slot_is_live(index) {
+                    self.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
+                    // What a view write resets first (below), so the slot is null in every part:
+                    // as victory-gpu's `HostHeap::make_at` with no view kept (`null_for`, then
+                    // `twin_made(index, false)`, `keep(index, None)`). Until 2026-11-27 this path
+                    // left the slot's twin and stride entries, so a nulled slot that had shown a
+                    // depth texture's twin still marked the twin written at every read.
+                    self.slot_reset(index);
+                    self.write_null_slot(index);
+                }
+            } else {
+                self.note("slot is not a view", || format!("{addr:#x} {words:x?}"));
             }
             return Exit::Final("the words resolve to no view; live caches words that are no view (the tag) and tries table misses again (live/slots.rs)");
         };

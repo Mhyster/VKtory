@@ -122,6 +122,25 @@ impl Live {
                     self.be.note("slot of a superseded placed texture read by a list with its old words (written again)", || format!("{:#x}", r.addr));
                 }
             }
+            // Fast path for non-view words in the primary heap: `r.words[0] != VIEW_TAG` never
+            // resolves to a view, so skip `ViewTable::resolve_ref` and only reset/null the slot
+            // if it previously held a live descriptor or side-table entry.
+            if !tracing
+                && !crate::tlcap::on()
+                && let Some(index) = known_index
+                && r.words[0] != frame::views::VIEW_TAG
+            {
+                self.be.slot_read_at_index(r.addr, index);
+                if self.be.slot_is_live(index) {
+                    self.be.clear_non_view_slot(r.addr, index);
+                    written += 1;
+                }
+                if let Some(cached) = self.slot_cache.primary_slot_mut(index) {
+                    *cached = r.words;
+                }
+                not_view += 1;
+                continue;
+            }
             let resolved = self.table.resolve_ref(r.words);
             if let Some(t) = self.trace.as_mut() {
                 use std::io::Write;

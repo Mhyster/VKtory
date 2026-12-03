@@ -501,6 +501,13 @@ pub(crate) struct Aside {
 }
 
 impl Aside {
+    #[inline]
+    pub(crate) fn is_dirty(&self, index: u32) -> bool {
+        self.dirty.get(index) != 0
+    }
+}
+
+impl Aside {
     /// `job` is collected (true) or the caller runs it now.
     fn collect(&mut self, job: Job) -> bool {
         if self.collecting {
