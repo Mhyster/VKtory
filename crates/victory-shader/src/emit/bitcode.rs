@@ -230,6 +230,8 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Loads from immutable host tables (e.g. `SLOT_STRIDES`) that are pure for the whole dispatch.
+    pure_loads: std::collections::HashSet<u32>,
 }
 
 impl Module {
@@ -387,6 +389,14 @@ impl Module {
             && census::enabled()
         {
             self.tags.insert(i, tag);
+        }
+    }
+
+    /// Marks load instruction `v` as reading an immutable host table so `opt` can CSE it across
+    /// stores and branches (`Effect::Pure`).
+    pub fn mark_pure(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.pure_loads.insert(i);
         }
     }
 

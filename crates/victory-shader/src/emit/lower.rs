@@ -3506,8 +3506,20 @@ impl<'a> Lower<'a> {
         let base = self.s.m.i32(VIEW_ADDRESSES);
         let byte = self.s.m.bin(c, Bin::Add, byte, base);
         let h = self.s.root_srv_handle(SLOT_STRIDES);
-        let words = self.raw_dwords(h, byte, 2);
-        Ok(Some((words[0], words[1])))
+        let (u, al, mask) = (self.s.m.undef(i32t), self.s.m.i32(4), self.s.m.i8(3));
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, u, mask, al],
+        );
+        // `SLOT_STRIDES` is immutable for the whole dispatch; mark pure so `opt` can CSE across stores.
+        self.s.m.mark_pure(r);
+        let (lo_f, hi_f) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
+        let (lo, hi) = (self.as_int(lo_f), self.as_int(hi_f));
+        Ok(Some((lo, hi)))
     }
 
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
@@ -8286,6 +8298,8 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         );
+        // `SLOT_STRIDES` is immutable for the whole dispatch; mark pure so `opt` can CSE across stores.
+        self.s.m.mark_pure(r);
         let f = self.s.m.extract(c, r, 0);
         let v = self.as_int(f);
         self.strides.insert(key, v);

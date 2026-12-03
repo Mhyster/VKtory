@@ -719,7 +719,13 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, _) => {
+                if self.pure_loads.contains(&i) {
+                    Effect::Pure
+                } else {
+                    effects[*f as usize]
+                }
+            }
         }
     }
 
@@ -1823,6 +1829,47 @@ mod tests {
         assert_eq!(stores[0], [x, p]);
         assert_eq!(stores[1][1], p);
         m.write();
+    }
+
+    #[test]
+    fn a_read_marked_pure_is_reused_past_a_store_on_a_branch() {
+        for marked in [true, false] {
+            let Diamond {
+                k:
+                    Kit {
+                        mut m,
+                        b,
+                        reads,
+                        writes,
+                        ..
+                    },
+                other,
+                join,
+                x,
+                y,
+                ..
+            } = diamond();
+            let first = m.call(b, reads, vec![x, y]);
+            m.call(other, writes, vec![x, y]);
+            let second = m.call(join, reads, vec![x, y]);
+            let elsewhere = m.call(join, reads, vec![y, x]);
+            if marked {
+                for v in [first, second, elsewhere] {
+                    m.mark_pure(v);
+                }
+            }
+            m.call(join, writes, vec![first, second]);
+            m.call(join, writes, vec![first, elsewhere]);
+            m.optimise(REUSE | LOADS);
+            assert_eq!(
+                stores(&m, join),
+                [
+                    vec![first, if marked { first } else { second }],
+                    vec![first, elsewhere]
+                ]
+            );
+            m.write();
+        }
     }
 
     // ---- the passes against an interpreter, on random programs ----
