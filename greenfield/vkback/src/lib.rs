@@ -3778,7 +3778,7 @@ impl Backend for VulkanBackend {
                 let region = vk::BufferImageCopy::default()
                     .buffer_offset(soff + corner)
                     .buffer_row_length(if fmt::is_bc(img.fmt) { row_pitch / bpp * 4 } else { row_pitch / bpp })
-                    .buffer_image_height(height)
+                    .buffer_image_height(if fmt::is_bc(img.fmt) { height.next_multiple_of(4) } else { height })
                     .image_subresource(sub)
                     .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: z as i32 })
                     .image_extent(vk::Extent3D { width: w, height: h, depth: d.max(1) });

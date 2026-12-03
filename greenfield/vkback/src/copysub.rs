@@ -138,7 +138,8 @@ impl VulkanBackend {
     /// freed once the list's batch is done (as a twin's, `inflight_temps`).
     pub(crate) fn ds_colour_copy(&mut self, cb: vk::CommandBuffer, src: vk::Image, dst: vk::Image, region: vk::ImageCopy, bytes: u32) {
         let e = region.extent;
-        let size = (u64::from(e.width) * u64::from(e.height) * u64::from(e.depth.max(1)) * u64::from(bytes)).max(16);
+        let layers = region.src_subresource.layer_count.max(region.dst_subresource.layer_count);
+        let size = ds_colour_staging_size(e, layers, bytes);
         let Ok(buf) = self.d.buffer(size, vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST, false) else {
             self.note("depth-colour copy: no buffer (not copied)", || format!("{size} bytes"));
             return;
@@ -154,6 +155,13 @@ impl VulkanBackend {
         self.note("plane copy through a buffer", || format!("{:?} -> {:?} {}x{}x{}", region.src_subresource.aspect_mask, region.dst_subresource.aspect_mask, e.width, e.height, e.depth));
         self.inflight_temps.push((self.serial + 1, vec![buf]));
     }
+}
+
+/// Staging buffer size for a depth/colour plane copy of `e` across `layer_count` array slices
+/// (`VUID-vkCmdCopyImageToBuffer-pRegions-00183` packs every layer sequentially into the buffer).
+pub(crate) fn ds_colour_staging_size(e: vk::Extent3D, layer_count: u32, bytes: u32) -> u64 {
+    let layers = u64::from(layer_count.max(1));
+    (u64::from(e.width) * u64::from(e.height) * u64::from(e.depth.max(1)) * layers * u64::from(bytes)).max(16)
 }
 
 #[cfg(test)]
@@ -224,5 +232,13 @@ mod tests {
         assert_eq!(ds_colour_pair(vk::Format::R16_UNORM, c, 2, vk::Format::D16_UNORM_S8_UINT, d, 3), Ok(2));
         assert!(ds_colour_pair(vk::Format::D32_SFLOAT, d, 4, vk::Format::R16_UNORM, c, 2).is_err());
         assert!(ds_colour_pair(vk::Format::D32_SFLOAT, d, 4, vk::Format::D32_SFLOAT, d, 4).is_err());
+    }
+
+    #[test]
+    fn ds_colour_staging_accounts_for_all_array_layers() {
+        let e = vk::Extent3D { width: 256, height: 256, depth: 1 };
+        assert_eq!(ds_colour_staging_size(e, 1, 4), 256 * 256 * 4);
+        assert_eq!(ds_colour_staging_size(e, 6, 4), 256 * 256 * 6 * 4);
+        assert_eq!(ds_colour_staging_size(vk::Extent3D { width: 1, height: 1, depth: 1 }, 1, 1), 16);
     }
 }
