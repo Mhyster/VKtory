@@ -47,6 +47,11 @@ use crate::*;
 /// watch found the title's CPU code reading (R32_FLOAT, R32G32_FLOAT, R16G16_UINT).
 const KINDS: [(u64, u32, u32); 4] = [(256, 256, 41), (256, 256, 16), (64, 64, 16), (128, 128, 36)];
 
+/// The phone camera's drawn photo target (960x536 linear RGBA8 render target, `victory-gpu`
+/// `texback::render_target_wanted`): the title's CPU encodes the Gallery/SMS JPEG from title
+/// memory, which stays zeros unless the drawn host copy is copied back.
+const PHOTO_TARGET: (u64, u32, u32) = (960, 536, 28);
+
 /// One texture's write-back, built on its first use and kept with the image.
 struct Job {
     image: vk::Image,
@@ -63,6 +68,8 @@ struct Job {
 pub(crate) struct TexBack {
     /// Slots holding an unordered view of a texture of the kinds: slot index -> image id.
     slots: fx::FxMap<u32, u64>,
+    /// Live host-copied render targets of [`PHOTO_TARGET`] shape that must be copied back when drawn/cleared.
+    targets: fx::FxSet<u64>,
     /// Textures the list being recorded wrote (in first-use order).
     written: Vec<u64>,
     jobs: HashMap<u64, Job>,
@@ -70,14 +77,29 @@ pub(crate) struct TexBack {
     pub(crate) made: (u64, u64),
 }
 
-/// Whether a texture of description `d` is of a kind written back.
+/// Whether a texture of description `d` is of a compute-written kind written back.
 fn wanted(d: &ResourceDesc) -> bool {
     d.dimension == 3 && d.samples <= 1 && KINDS.contains(&(d.width, d.height, d.format))
+}
+
+/// Whether `d` is the phone camera's 960x536 linear RGBA8 single-mip, single-layer, non-MSAA render target.
+fn render_target_wanted(d: &ResourceDesc) -> bool {
+    const LINEAR: u32 = 0x100;
+    d.dimension == 3
+        && d.layout == LINEAR
+        && d.samples <= 1
+        && d.depth_or_array == 1
+        && d.mips == 1
+        && (d.width, d.height, d.format) == PHOTO_TARGET
 }
 
 impl TexBack {
     pub(crate) fn slots_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+
+    pub(crate) fn targets_empty(&self) -> bool {
+        self.targets.is_empty()
     }
 }
 
@@ -111,9 +133,27 @@ impl VulkanBackend {
         }
     }
 
+    /// Texture `id` was just created as `img`: track host-copied phone-camera photo render targets
+    /// so draws and clears queue their write-back to title memory.
+    pub(crate) fn texback_image_made(&mut self, id: u64, img: &Img) {
+        let copied = img.mem != vk::DeviceMemory::null() || self.arena_of.contains_key(&img.image);
+        if copied && render_target_wanted(&img.desc) {
+            self.texback.targets.insert(id);
+        }
+    }
+
+    /// A draw or clear writes render target `id`: if it is a tracked phone-camera photo target,
+    /// queue it for GPU write-back when the list closes.
+    pub(crate) fn texback_target_written(&mut self, id: u64) {
+        if self.texback.targets.contains(&id) && !self.texback.written.contains(&id) {
+            self.texback.written.push(id);
+        }
+    }
+
     /// Texture `id` is destroyed: its job goes once the GPU is past it.
     pub(crate) fn texback_gone(&mut self, id: u64) {
         self.texback.slots.retain(|_, v| *v != id);
+        self.texback.targets.remove(&id);
         self.texback.written.retain(|v| *v != id);
         if let Some(j) = self.texback.jobs.remove(&id) {
             self.inflight_temps.push((self.serial + 1, vec![j.lin, j.runs]));
@@ -257,5 +297,17 @@ mod tests {
         assert!(wanted(&d(256, 256, 16)));
         assert!(!wanted(&d(256, 256, 2)));
         assert!(!wanted(&ResourceDesc { samples: 4, ..d(256, 256, 41) }));
+    }
+
+    #[test]
+    fn only_the_phone_photo_shape_is_a_linear_render_target() {
+        let photo = ResourceDesc { dimension: 3, alignment: 0, width: 960, height: 536, depth_or_array: 1, mips: 1, format: 28, samples: 1, quality: 0, layout: 0x100, flags: 1 };
+        assert!(render_target_wanted(&photo));
+        assert!(!render_target_wanted(&ResourceDesc { layout: 0, ..photo }));
+        assert!(!render_target_wanted(&ResourceDesc { mips: 2, ..photo }));
+        assert!(!render_target_wanted(&ResourceDesc { samples: 2, ..photo }));
+        assert!(!render_target_wanted(&ResourceDesc { depth_or_array: 2, ..photo }));
+        assert!(!render_target_wanted(&ResourceDesc { dimension: 1, ..photo }));
+        assert!(!render_target_wanted(&ResourceDesc { width: 1920, ..photo }));
     }
 }

@@ -86,6 +86,11 @@ impl VulkanBackend {
             "op: clear" => self.clear_att.take().into_iter().collect(),
             _ => vec![],
         };
+        if !self.texback.targets_empty() {
+            for &a in &atts {
+                self.texback_target_written(a);
+            }
+        }
         let continuing = class == "op: draw" && self.same_pass();
         if continuing {
             // Same pass: Vulkan keeps primitive order for attachment writes, as D3D12 does.

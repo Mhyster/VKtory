@@ -174,6 +174,7 @@ impl VulkanBackend {
     /// Texture `id` has image `img` now: every image of a texture goes in here, so its idle entry is filed
     /// under the memory it is in (`idle.rs`). Live only: nothing sweeps outside the live renderer.
     pub(crate) fn image_made(&mut self, id: u64, img: crate::Img) {
+        self.texback_image_made(id, &img);
         self.images.insert(id, img);
         if self.live {
             self.unnamed_now(id);
