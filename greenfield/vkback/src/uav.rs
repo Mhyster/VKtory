@@ -16,7 +16,7 @@ impl VulkanBackend {
             && fmt::linear_of(f).is_some_and(|l| self.storage_ok(l))
     }
 
-    fn storage_ok(&self, f: vk::Format) -> bool {
+    pub(crate) fn storage_ok(&self, f: vk::Format) -> bool {
         unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, f) }.optimal_tiling_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
     }
 

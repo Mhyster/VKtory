@@ -495,7 +495,7 @@ impl VulkanBackend {
                 // Unordered access to a depth texture: a view of the colour twin of the plane it
                 // names (`depth_twin`, victory-gpu `twin_uav`).
                 let plane = if viewdesc::uav_stencil(desc) { PLANE_STENCIL } else { PLANE_DEPTH };
-                match self.twin_view(resource, plane, key) {
+                match self.twin_view(resource, plane, desc[0], key) {
                     Some(r) => {
                         self.twin_slots.insert(index, (resource, plane));
                         self.slot_flags.set(index, slotcache::FLAG_HOOK);

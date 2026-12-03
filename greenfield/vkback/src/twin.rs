@@ -73,6 +73,7 @@ impl VulkanBackend {
             let (w, h) = (d.width as u32, d.height.max(1));
             let depth3 = if d.dimension == 4 { u32::from(d.depth_or_array) } else { 1 };
             let ci = vk::ImageCreateInfo::default()
+                .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
                 .image_type(if d.dimension == 4 { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
                 .format(fmt)
                 .extent(vk::Extent3D { width: w, height: h, depth: depth3 })
@@ -129,9 +130,12 @@ impl VulkanBackend {
     }
 
     /// An unordered view of plane `plane` of depth texture `id` as described by `key`: the same
-    /// view of that plane's twin.
-    pub(crate) fn twin_view(&mut self, id: u64, plane: u8, key: ViewKey) -> Option<Result<vk::ImageView, String>> {
-        let (image, fmt) = self.depth_twin(id, plane).map(|t| (t.image, t.fmt))?;
+    /// view of that plane's twin, keeping the UAV's typed DXGI format (`uav_dxgi`, e.g. `R32_UINT`
+    /// or `R16_UINT`) when its texel size matches the twin's compatibility class and the device
+    /// supports `STORAGE_IMAGE` for it (otherwise falling back to the twin's default format).
+    pub(crate) fn twin_view(&mut self, id: u64, plane: u8, uav_dxgi: u32, key: ViewKey) -> Option<Result<vk::ImageView, String>> {
+        let (image, default_fmt) = self.depth_twin(id, plane).map(|t| (t.image, t.fmt))?;
+        let fmt = twin_uav_format(default_fmt, uav_dxgi, |f| self.storage_ok(f));
         Some(self.view_for(ViewKey { image, fmt, ..key }, false))
     }
 
@@ -262,5 +266,64 @@ impl VulkanBackend {
         }
         self.barrier_all(cb);
         self.need_barrier = true;
+    }
+}
+
+/// Resolves the storage-image view format for a depth/stencil colour twin (`default_fmt`) given
+/// the UAV's DXGI format `uav_dxgi`: keeps the requested typed format (e.g. `R32_UINT`, `R16_UINT`,
+/// `R16_SFLOAT`, `R8_UNORM`) when it is a non-compressed colour format in the same byte-size
+/// compatibility class as `default_fmt` and `storage_ok` accepts it; otherwise falls back to
+/// `default_fmt`.
+pub(crate) fn twin_uav_format(default_fmt: vk::Format, uav_dxgi: u32, storage_ok: impl Fn(vk::Format) -> bool) -> vk::Format {
+    if uav_dxgi == 0 {
+        return default_fmt;
+    }
+    let default_bpp = match default_fmt {
+        vk::Format::R32_SFLOAT => 4,
+        vk::Format::R16_UNORM => 2,
+        vk::Format::R8_UINT => 1,
+        _ => return default_fmt,
+    };
+    let Some((req_fmt, req_bpp)) = fmt::dxgi(pc_format(uav_dxgi), false) else {
+        return default_fmt;
+    };
+    let req_fmt = fmt::linear_of(req_fmt).unwrap_or(req_fmt);
+    if !fmt::is_bc(req_fmt) && req_bpp == default_bpp && storage_ok(req_fmt) {
+        req_fmt
+    } else {
+        default_fmt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn twin_uav_keeps_compatible_typed_integer_and_float_formats() {
+        let ok = |f: vk::Format| {
+            !matches!(
+                f,
+                vk::Format::D16_UNORM
+                    | vk::Format::D32_SFLOAT
+                    | vk::Format::D32_SFLOAT_S8_UINT
+                    | vk::Format::D16_UNORM_S8_UINT
+            )
+        };
+        // 32-bit depth twin (R32_SFLOAT) accessed via R32_UINT (42) / R32_SINT (43) / R32_FLOAT (41).
+        assert_eq!(twin_uav_format(vk::Format::R32_SFLOAT, 42, ok), vk::Format::R32_UINT);
+        assert_eq!(twin_uav_format(vk::Format::R32_SFLOAT, 43, ok), vk::Format::R32_SINT);
+        assert_eq!(twin_uav_format(vk::Format::R32_SFLOAT, 41, ok), vk::Format::R32_SFLOAT);
+        // 16-bit depth twin (R16_UNORM) accessed via R16_UINT (57) / R16_FLOAT (54).
+        assert_eq!(twin_uav_format(vk::Format::R16_UNORM, 57, ok), vk::Format::R16_UINT);
+        assert_eq!(twin_uav_format(vk::Format::R16_UNORM, 54, ok), vk::Format::R16_SFLOAT);
+        // Stencil twin (R8_UINT) accessed via R8_UNORM (61) / R8_UINT (62).
+        assert_eq!(twin_uav_format(vk::Format::R8_UINT, 61, ok), vk::Format::R8_UNORM);
+        assert_eq!(twin_uav_format(vk::Format::R8_UINT, 62, ok), vk::Format::R8_UINT);
+        // Mismatched bpp, zero, or depth-typed DXGI format falls back to twin default.
+        assert_eq!(twin_uav_format(vk::Format::R16_UNORM, 42, ok), vk::Format::R16_UNORM);
+        assert_eq!(twin_uav_format(vk::Format::R32_SFLOAT, 0, ok), vk::Format::R32_SFLOAT);
+        assert_eq!(twin_uav_format(vk::Format::R32_SFLOAT, 40, ok), vk::Format::R32_SFLOAT);
+        assert_eq!(twin_uav_format(vk::Format::R32_SFLOAT, 42, |_| false), vk::Format::R32_SFLOAT);
     }
 }
