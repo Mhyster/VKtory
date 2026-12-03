@@ -168,9 +168,18 @@ impl Decoder {
             self.pending_targets.clear();
             return;
         };
+        // Their work comes as the plain call they make, recorded after them. Not so DispatchX,
+        // which victory-gpu runs itself, with its flags.
+        if matches!(e, Entry::ListResetX | Entry::CopyResourceX | Entry::CopyTextureRegionX) {
+            self.pending.clear();
+            self.pending_targets.clear();
+            counts[3] += 1;
+            return;
+        }
         let slots = self.take_slots();
         let targets = if self.pending_targets.is_empty() { Vec::new() } else { let v = self.pending_targets.clone(); self.pending_targets.clear(); v };
-        let rec = Rec { seq, entry, this, args: Args::new(args), slots, targets };
+        let call = super::decoded::DecodedCall::decode(entry, this, args).map_err(|err| Box::new((err, Args::new(args))));
+        let rec = Rec { seq, entry, this, call, slots, targets };
         match e {
             Entry::ListReset => {
                 // The list's previous recording is gone with the reset (D3D12: a list is
@@ -188,9 +197,6 @@ impl Decoder {
                 v.push(rec);
                 self.closed.insert(this, Arc::new(v));
             }
-            // (Their work comes as the plain call they make, recorded after them. Not so DispatchX,
-            // which victory-gpu runs itself, with its flags.)
-            Entry::ListResetX | Entry::CopyResourceX | Entry::CopyTextureRegionX => self.give_back(rec),
             _ => match self.open.get_mut(&this) {
                 Some(v) => v.push(rec),
                 None => self.give_back(rec),

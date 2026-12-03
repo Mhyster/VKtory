@@ -27,10 +27,12 @@ use frame::views::{ResolvedRef, TargetRecord, ViewTable};
 use crate::fx::{FxNew, HashMap};
 use std::sync::{Arc, Mutex};
 use vicrec::event::{Entry, Event, Parsed};
+mod decoded;
 mod liststage;
 mod slots;
 mod storestart;
 mod present;
+use decoded::DecodedCall;
 pub use liststage::{Decoded, Decoder};
 use liststage::Item;
 
@@ -57,7 +59,7 @@ const DEDUPED: u64 = 1 << 63;
 
 /// A list call's arguments: inline up to 40 bytes (most calls), so a stored call is no heap
 /// allocation and a list's calls sit together in memory when it is replayed.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Args {
     Inline(u8, [u8; 40]),
     Heap(Box<[u8]>),
@@ -90,7 +92,7 @@ struct Rec {
     seq: u64,
     entry: u16,
     this: u64,
-    args: Args,
+    call: Result<DecodedCall, Box<(decode::DecodeError, Args)>>,
     slots: Vec<SlotRead>,
     /// Render target and depth records as the call read them (handle, 40 bytes).
     targets: Vec<(u64, [u8; TargetRecord::SIZE])>,
@@ -850,21 +852,17 @@ impl Live {
         let done = self.be.completed_serial();
         let mut local: HashMap<u64, u64> = HashMap::new();
         for c in lists.iter().flatten().flat_map(|v| v.iter()) {
-            // Only the wait and write calls matter; decoding the rest is skipped.
-            if !matches!(Entry::from_u16(c.entry), Some(Entry::Write32 | Entry::Write64 | Entry::WaitValue | Entry::WaitValue64)) {
-                continue;
-            }
-            let Ok(rec) = decode::decode_call(c.entry, c.this, &c.args) else { continue };
-            match rec.call {
-                Call::Write32 { address, value, .. } => {
-                    local.insert(address, u64::from(value));
+            match &c.call {
+                Ok(DecodedCall::Write32 { address, value }) => {
+                    local.insert(*address, u64::from(*value));
                 }
-                Call::Write64 { address, value, b: 0, .. } => {
-                    local.insert(address, value);
+                Ok(DecodedCall::Write64 { address, value, b: 0 }) => {
+                    local.insert(*address, *value);
                 }
-                Call::WaitValue { address, op, value } | Call::WaitValue64 { address, op, value } => {
-                    let w = ValueWait { address, op, value, wide: matches!(rec.call, Call::WaitValue64 { .. }) };
-                    if local.get(&address).is_some_and(|&v| w.holds_for(v)) {
+                Ok(DecodedCall::WaitValue { address, op, value } | DecodedCall::WaitValue64 { address, op, value }) => {
+                    let wide = matches!(c.call, Ok(DecodedCall::WaitValue64 { .. }));
+                    let w = ValueWait { address: *address, op: *op, value: *value, wide };
+                    if local.get(address).is_some_and(|&v| w.holds_for(v)) {
                         continue;
                     }
                     if !self.value_met(&w, done) {
@@ -986,23 +984,24 @@ impl Live {
         use Stage::*;
         for (i, with_slots) in picks {
             let c = &calls[i];
-            let rec = match decode::decode_call(c.entry, c.this, &c.args) {
-                Ok(r) => r,
-                Err(e) => {
+            let call = match &c.call {
+                Ok(call) => call,
+                Err(err) => {
                     // A list call that does not decode is left out (rule 32: logged and counted, not silent).
-                    self.be.fail("list call record does not decode (left out)", || format!("entry {:?} this {:#x} list {list:#x} seq {}: {e:?}; args ({} bytes) {:02x?}", c.entry, c.this, c.seq, c.args.len(), &c.args[..c.args.len().min(64)]));
+                    let (e, args) = &**err;
+                    self.be.fail("list call record does not decode (left out)", || format!("entry {:?} this {:#x} list {list:#x} seq {}: {e:?}; args ({} bytes) {:02x?}", c.entry, c.this, c.seq, args.len(), &args[..args.len().min(64)]));
                     continue;
                 }
             };
             self.ev_counts[5] += 1;
             if let Some(t) = self.trace.as_mut() {
                 use std::io::Write;
-                let mut line = format!("{list:#x} {:?}", rec.call);
+                let mut line = format!("{list:#x} {call:?}");
                 line.truncate(400);
-                if let Call::SetPipeline(p) = rec.call {
+                if let DecodedCall::SetPipeline(p) = *call {
                     line.push_str(&format!(" = {}", self.be.pipeline_desc(p)));
                 }
-                if let Call::VertexBuffers { views, .. } = &rec.call {
+                if let DecodedCall::VertexBuffers { views, .. } = call {
                     for v in views.iter().take(1) {
                         let mut b = [0u8; 96];
                         if read_self(v.address, &mut b) {
@@ -1019,62 +1018,58 @@ impl Live {
                 self.slot_reads(&c.slots, seq);
             }
             let be = &mut self.be;
-            match rec.call {
-                Call::ListReset { allocator, pipeline } => {
-                    if pipeline != 0 {
-                        self.obj(pipeline, seq);
+            match call {
+                DecodedCall::ListReset { allocator, pipeline } => {
+                    if *pipeline != 0 {
+                        self.obj(*pipeline, seq);
                     }
-                    self.be.begin_list(list, allocator, pipeline);
+                    self.be.begin_list(list, *allocator, *pipeline);
                 }
-                Call::ListClose => be.end_list(list),
+                DecodedCall::ListClose => be.end_list(list),
                 // Companions of the plain record next to them, which carries what a replay runs (frame
                 // decode.rs `Call::DispatchX`); their extra words are not decoded yet.
-                Call::ListResetX(_) | Call::CopyResourceX(_) | Call::CopyTextureRegionX(_) => {}
-                Call::DispatchX(raw) => {
-                    let w = |i: usize| raw.get(4 * i..4 * i + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
-                    if raw.len() >= 16 {
-                        be.dispatch_x(w(0), w(1), w(2), w(3));
-                    } else {
-                        be.note("DispatchX shorter than its four words (dropped)", || format!("{} bytes", raw.len()));
-                    }
-                }
-                Call::Draw { vertex_count, instance_count, start_vertex, start_instance } => be.draw(vertex_count, instance_count, start_vertex, start_instance),
-                Call::DrawIndexed { index_count, instance_count, start_index, base_vertex, start_instance } => be.draw_indexed(index_count, instance_count, start_index, base_vertex, start_instance),
-                Call::Dispatch { x, y, z } => be.dispatch(x, y, z),
-                Call::DispatchMesh { x, y, z } => be.dispatch_mesh(x, y, z),
-                Call::DispatchMeshX { groups, a, b, c } => be.dispatch_mesh_x(groups, a, b, c),
-                Call::CopyBufferRegion { dst, dst_offset, src, src_offset, len } => {
+                DecodedCall::ListCompanion => {}
+                DecodedCall::DispatchX([w0, w1, w2, w3]) => be.dispatch_x(*w0, *w1, *w2, *w3),
+                DecodedCall::DispatchXShort(len) => be.note("DispatchX shorter than its four words (dropped)", || format!("{len} bytes")),
+                DecodedCall::Draw { vertex_count, instance_count, start_vertex, start_instance } => be.draw(*vertex_count, *instance_count, *start_vertex, *start_instance),
+                DecodedCall::DrawIndexed { index_count, instance_count, start_index, base_vertex, start_instance } => be.draw_indexed(*index_count, *instance_count, *start_index, *base_vertex, *start_instance),
+                DecodedCall::Dispatch { x, y, z } => be.dispatch(*x, *y, *z),
+                DecodedCall::DispatchMesh { x, y, z } => be.dispatch_mesh(*x, *y, *z),
+                DecodedCall::DispatchMeshX { groups, a, b, c } => be.dispatch_mesh_x(*groups, *a, *b, *c),
+                DecodedCall::CopyBufferRegion(args) => {
+                    let &(dst, dst_offset, src, src_offset, len) = &**args;
                     self.obj(dst, seq);
                     self.obj(src, seq);
                     self.be.copy_buffer_region(dst, dst_offset, src, src_offset, len)
                 }
-                Call::CopyTextureRegion { dst, x, y, z, src, src_box } => {
+                DecodedCall::CopyTextureRegion(args) => {
+                    let &(dst, x, y, z, src, src_box) = &**args;
                     for l in [dst, src].into_iter().flatten() {
                         self.obj(l.resource, seq);
                     }
                     self.be.copy_texture_region(dst, x, y, z, src, src_box)
                 }
-                Call::CopyResource { dst, src } => {
-                    self.obj(dst, seq);
-                    self.obj(src, seq);
-                    self.be.copy_resource(dst, src)
+                DecodedCall::CopyResource { dst, src } => {
+                    self.obj(*dst, seq);
+                    self.obj(*src, seq);
+                    self.be.copy_resource(*dst, *src)
                 }
-                Call::Resolve { dst, dst_sub, src, src_sub, format } => {
-                    self.obj(dst, seq);
-                    self.obj(src, seq);
-                    self.be.resolve(dst, dst_sub, src, src_sub, format)
+                DecodedCall::Resolve { dst, dst_sub, src, src_sub, format } => {
+                    self.obj(*dst, seq);
+                    self.obj(*src, seq);
+                    self.be.resolve(*dst, *dst_sub, *src, *src_sub, *format)
                 }
-                Call::Topology(t) => be.set_topology(t),
-                Call::Viewports(v) => be.set_viewports(&v),
-                Call::Scissors(r) => be.set_scissors(&r),
-                Call::BlendFactor(f) => be.set_blend_factor(f),
-                Call::StencilRef(r) => be.set_stencil_ref(r),
-                Call::SetPipeline(p) => {
-                    self.obj(p, seq);
-                    self.be.set_pipeline(p)
+                DecodedCall::Topology(t) => be.set_topology(*t),
+                DecodedCall::Viewports(v) => be.set_viewports(v),
+                DecodedCall::Scissors(r) => be.set_scissors(r),
+                DecodedCall::BlendFactor(f) => be.set_blend_factor(*f),
+                DecodedCall::StencilRef(r) => be.set_stencil_ref(*r),
+                DecodedCall::SetPipeline(p) => {
+                    self.obj(*p, seq);
+                    self.be.set_pipeline(*p)
                 }
-                Call::Barrier(b) => {
-                    for x in &b {
+                DecodedCall::Barrier(b) => {
+                    for x in b {
                         match *x {
                             ResBarrier::Transition { resource, .. } | ResBarrier::Uav { resource } => {
                                 self.obj(resource, seq);
@@ -1086,10 +1081,10 @@ impl Live {
                             ResBarrier::Other(_) => {}
                         }
                     }
-                    self.be.barrier(&b)
+                    self.be.barrier(b)
                 }
-                Call::BarrierGroupsFull { groups } => {
-                    for g in &groups {
+                DecodedCall::BarrierGroupsFull { groups } => {
+                    for g in groups {
                         for b in &g.barriers {
                             if let GroupBarrier::Texture { resource, .. } | GroupBarrier::Buffer { resource, .. } = *b {
                                 self.obj(resource, seq);
@@ -1101,88 +1096,97 @@ impl Live {
                             }
                         }
                     }
-                    self.be.barrier_groups(&groups)
+                    self.be.barrier_groups(groups)
                 }
                 // victory-gpu record.rs records every BarrierGroups call as BarrierGroupsFull; a pointer-only
                 // record reaching the live path means its barriers are lost (rule 32).
-                Call::BarrierGroups { count } => self.be.fail("BarrierGroups record without its groups (barriers not run)", || format!("list {list:#x} seq {} count {count}", c.seq)),
-                Call::Heaps(h) => {
-                    for &x in &h {
+                DecodedCall::BarrierGroups { count } => self.be.fail("BarrierGroups record without its groups (barriers not run)", || format!("list {list:#x} seq {} count {count}", c.seq)),
+                DecodedCall::Heaps(h) => {
+                    for &x in h {
                         self.obj(x, seq);
                     }
-                    self.be.set_heaps(&h)
+                    self.be.set_heaps(h)
                 }
-                Call::ComputeTable { slot, handle } => be.set_root_table(Compute, slot, handle),
-                Call::GraphicsTable { slot, handle } => be.set_root_table(Graphics, slot, handle),
-                Call::ComputeConstant { slot, value, offset } => be.set_root_constants(Compute, slot, offset, &[value]),
-                Call::GraphicsConstant { slot, value, offset } => be.set_root_constants(Graphics, slot, offset, &[value]),
-                Call::ComputeConstants { slot, count, values, offset } => with_u32s_n(values, count, |s| be.set_root_constants(Compute, slot, offset, s)),
-                Call::GraphicsConstants { slot, count, values, offset } => with_u32s_n(values, count, |s| be.set_root_constants(Graphics, slot, offset, s)),
-                Call::ComputeView { slot, address } => be.set_root_view(Compute, slot, address),
-                Call::GraphicsView { slot, address } => be.set_root_view(Graphics, slot, address),
-                Call::IndexBuffer(v) => be.set_index_buffer(v),
-                Call::VertexBuffers { start, views, .. } => be.set_vertex_buffers(start, &views),
-                Call::Targets { count, handles, single, depth } => {
-                    let given = if single && !handles.is_empty() { count as usize } else { (count as usize).min(handles.len()) };
+                DecodedCall::ComputeTable { slot, handle } => be.set_root_table(Compute, *slot, *handle),
+                DecodedCall::GraphicsTable { slot, handle } => be.set_root_table(Graphics, *slot, *handle),
+                DecodedCall::ComputeConstant { slot, value, offset } => be.set_root_constants(Compute, *slot, *offset, &[*value]),
+                DecodedCall::GraphicsConstant { slot, value, offset } => be.set_root_constants(Graphics, *slot, *offset, &[*value]),
+                DecodedCall::ComputeConstants(args) => {
+                    let (slot, count, values, offset) = &**args;
+                    with_u32s_n(values, *count, |s| be.set_root_constants(Compute, *slot, *offset, s))
+                }
+                DecodedCall::GraphicsConstants(args) => {
+                    let (slot, count, values, offset) = &**args;
+                    with_u32s_n(values, *count, |s| be.set_root_constants(Graphics, *slot, *offset, s))
+                }
+                DecodedCall::ComputeView { slot, address } => be.set_root_view(Compute, *slot, *address),
+                DecodedCall::GraphicsView { slot, address } => be.set_root_view(Graphics, *slot, *address),
+                DecodedCall::IndexBuffer(v) => be.set_index_buffer(*v),
+                DecodedCall::VertexBuffers { start, views } => be.set_vertex_buffers(*start, views),
+                DecodedCall::Targets(args) => {
+                    let (count, handles, single, depth) = &**args;
+                    let given = if *single && !handles.is_empty() { *count as usize } else { (*count as usize).min(handles.len()) };
                     if given > 8 {
                         crate::listrec::beyond_d3d12("more than D3D12's 8 render targets", || format!("{given} targets; the first 8 kept"));
                     }
                     let n = given.min(8);
                     let mut rts = [TargetRef { handle: 0, resource: 0, desc: None, depth: false }; 8];
                     for (i, slot) in rts[..n].iter_mut().enumerate() {
-                        let h = if single { handles[0] + i as u64 * 128 } else { handles[i] };
+                        let h = if *single { handles[0] + i as u64 * 128 } else { handles[i] };
                         *slot = self.target(&c.targets, h, false, seq);
                     }
                     let d = depth.map(|h| self.target(&c.targets, h, true, seq));
                     self.be.set_targets(&rts[..n], d)
                 }
-                Call::ClearRtv { handle, color, rects } => {
-                    let t = self.target(&c.targets, handle, false, seq);
-                    self.be.clear_rtv(t, color, &rects)
+                DecodedCall::ClearRtv(args) => {
+                    let (handle, color, rects) = &**args;
+                    let t = self.target(&c.targets, *handle, false, seq);
+                    self.be.clear_rtv(t, *color, rects)
                 }
-                Call::ClearDsv { handle, flags, depth, stencil, rects } => {
-                    let t = self.target(&c.targets, handle, true, seq);
-                    self.be.clear_dsv(t, flags, depth, stencil, &rects)
+                DecodedCall::ClearDsv(args) => {
+                    let (handle, flags, depth, stencil, rects) = &**args;
+                    let t = self.target(&c.targets, *handle, true, seq);
+                    self.be.clear_dsv(t, *flags, *depth, *stencil, rects)
                 }
-                Call::ExecuteIndirect { signature, max, args, offset, count, count_offset } => {
+                DecodedCall::ExecuteIndirect(args) => {
+                    let &(signature, max, args_res, offset, count, count_offset) = &**args;
                     self.obj(signature, seq);
-                    self.obj(args, seq);
+                    self.obj(args_res, seq);
                     self.obj(count, seq);
-                    self.be.execute_indirect(signature, max, args, offset, count, count_offset)
+                    self.be.execute_indirect(signature, max, args_res, offset, count, count_offset)
                 }
-                Call::CopyMemory { dst, src, len, flags } => be.copy_memory(dst, src, len, flags),
-                Call::DepthBounds { min, max } => be.set_depth_bounds(min, max),
-                Call::Write32 { address, value, .. } => be.write_value(address, u64::from(value), 32),
-                Call::Write64 { address, value, b: flags, .. } => {
+                DecodedCall::CopyMemory { dst, src, len, flags } => be.copy_memory(*dst, *src, *len, *flags),
+                DecodedCall::DepthBounds { min, max } => be.set_depth_bounds(*min, *max),
+                DecodedCall::Write32 { address, value } => be.write_value(*address, u64::from(*value), 32),
+                DecodedCall::Write64 { address, value, b: flags } => {
                     // Flag 1: the GPU timestamp (100 MHz), 2: the system timestamp (the title's
                     // QPC, 10 MHz). Written now, and again by the CPU once the GPU has run the list
                     // (`stamps`), as the D3D12 path writes them when the list has run.
-                    let v = match flags {
+                    let v = match *flags {
                         1 => gpu_clock(),
                         2 => system_clock(),
-                        _ => value,
+                        _ => *value,
                     };
-                    be.write_value(address, v, 64);
-                    if flags == 1 || flags == 2 {
-                        be.stamps.push((address, flags as u8, 1, 8));
+                    be.write_value(*address, v, 64);
+                    if *flags == 1 || *flags == 2 {
+                        be.stamps.push((*address, *flags as u8, 1, 8));
                     }
                 }
-                Call::WaitValue { address, op, value } => be.wait_value(address, op, value, 32),
-                Call::WaitValue64 { address, op, value } => be.wait_value(address, op, value, 64),
-                Call::QueryMark { heap, a, b } => be.query_mark(heap, a, b),
-                Call::ResolveQueries { heap, kind, first, count, buffer, offset } => {
+                DecodedCall::WaitValue { address, op, value } => be.wait_value(*address, *op, *value, 32),
+                DecodedCall::WaitValue64 { address, op, value } => be.wait_value(*address, *op, *value, 64),
+                DecodedCall::QueryMark { heap, a, b } => be.query_mark(*heap, *a, *b),
+                DecodedCall::ResolveQueries(args) => {
+                    let &(heap, kind, first, count, buffer, offset) = &**args;
                     self.obj(buffer, seq);
                     self.be.gpu_clock = gpu_clock();
                     self.be.resolve_queries(heap, kind, first, count, buffer, offset)
                 }
-                Call::Sync { a, b, c, d } => be.sync(a, b, c, d),
-                Call::AllocateUpload { size, alignment, address } => be.allocate_upload(size, alignment, address),
-                other => {
+                DecodedCall::Sync { a, b, c, d } => be.sync(*a, *b, *c, *d),
+                DecodedCall::AllocateUpload { size, alignment, address } => be.allocate_upload(*size, *alignment, *address),
+                DecodedCall::Other(desc) => {
                     // A list call this match does not run (rule 32: was a silent `_ => {}`).
                     be.fail("list call not handled by the live path (left out)", || {
-                        let mut d = format!("list {list:#x} seq {}: {other:?}", c.seq);
-                        d.truncate(400);
-                        d
+                        format!("list {list:#x} seq {}: {desc}", c.seq)
                     })
                 }
             }
@@ -1334,13 +1338,9 @@ fn o_latest_alive(objects: &ObjectTable, id: u64, created: u64) -> bool {
 fn label_writes_of<'a>(calls: impl Iterator<Item = &'a Rec>) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = vec![];
     for c in calls {
-        if !matches!(Entry::from_u16(c.entry), Some(Entry::Write32 | Entry::Write64)) {
-            continue;
-        }
-        let Ok(rec) = decode::decode_call(c.entry, c.this, &c.args) else { continue };
-        let w = match rec.call {
-            Call::Write32 { address, value, .. } => (address, u64::from(value)),
-            Call::Write64 { address, value, b: 0, .. } => (address, value),
+        let w = match c.call {
+            Ok(DecodedCall::Write32 { address, value }) => (address, u64::from(value)),
+            Ok(DecodedCall::Write64 { address, value, b: 0 }) => (address, value),
             _ => continue,
         };
         out.retain(|x| x.0 != w.0);
