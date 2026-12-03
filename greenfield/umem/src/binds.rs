@@ -259,6 +259,85 @@ fn drop_stale(st: &mut State, s: usize, e: usize) {
 }
 
 
+/// Trims or removes queued binds overlapping `[s, e)` from `pending_ranges` and `pending`,
+/// returning the total overlapped bytes. Keeps `pending_ranges` pairwise disjoint and preserves
+/// exact `(resource_offset, size, memory, memory_offset)` on any surviving left/right subranges
+/// so partial overlaps coalesce into one `vkQueueBindSparse` batch instead of forcing an extra
+/// flush (`VUID-VkBindSparseInfo-pBufferBinds`).
+pub(crate) fn trim_pending_range(
+    pending_ranges: &mut std::collections::BTreeMap<u64, u64>,
+    pending: &mut Vec<(vk::Buffer, vk::SparseMemoryBind)>,
+    window_buf: impl Fn(u64) -> Option<vk::Buffer>,
+    s: u64,
+    e: u64,
+) -> u64 {
+    // Fast path: `pending_ranges` are pairwise disjoint, so only a range starting before `e` can
+    // overlap `[s, e)`.
+    if !pending_ranges.range(..e).next_back().is_some_and(|(_, &pe)| pe > s) {
+        return 0;
+    }
+    let hits: Vec<(u64, u64)> = pending_ranges
+        .range(..e)
+        .rev()
+        .take_while(|(_, &pe)| pe > s)
+        .map(|(&ps, &pe)| (ps, pe))
+        .collect();
+    let mut overlapped = 0u64;
+    for (ps, pe) in hits {
+        pending_ranges.remove(&ps);
+        overlapped += pe.min(e) - ps.max(s);
+        if ps < s {
+            pending_ranges.insert(ps, s);
+        }
+        if pe > e {
+            pending_ranges.insert(e, pe);
+        }
+    }
+    // Collect `(window_base, buffer)` for every window `[s, e)` touches (almost always one).
+    let mut touched: Vec<(u64, vk::Buffer)> = Vec::with_capacity(2);
+    let mut idx = s >> WIN_SHIFT;
+    while idx << WIN_SHIFT < e {
+        if let Some(buf) = window_buf(idx) {
+            touched.push((idx << WIN_SHIFT, buf));
+        }
+        idx += 1;
+    }
+    if touched.is_empty() {
+        return overlapped;
+    }
+    let null = vk::DeviceMemory::null();
+    let mut out = Vec::with_capacity(pending.len() + 1);
+    for (buf, bind) in pending.drain(..) {
+        let Some(&(win_base, _)) = touched.iter().find(|&&(_, b)| b == buf) else {
+            out.push((buf, bind));
+            continue;
+        };
+        let bs = win_base + bind.resource_offset;
+        let be = bs + bind.size;
+        if be <= s || bs >= e {
+            out.push((buf, bind));
+            continue;
+        }
+        if bs < s {
+            out.push((buf, vk::SparseMemoryBind { size: s - bs, ..bind }));
+        }
+        if be > e {
+            let skip = e - bs;
+            out.push((
+                buf,
+                vk::SparseMemoryBind {
+                    resource_offset: bind.resource_offset + skip,
+                    size: be - e,
+                    memory_offset: if bind.memory == null { 0 } else { bind.memory_offset + skip },
+                    ..bind
+                },
+            ));
+        }
+    }
+    *pending = out;
+    overlapped
+}
+
 impl Memory {
     fn order(&self) -> &Order { &self.order }
 
@@ -376,18 +455,22 @@ impl Memory {
             drop_stale(st, start, start + len as usize);
         }
         let (mut s, e) = (start as u64, start as u64 + len);
-        // A range bound twice in one batch is undefined (VUID-VkBindSparseInfo-pBufferBinds): the
-        // earlier binds go first, in a flush of their own. Except (`coalesce`) when the earlier one
-        // is exactly this range: it is replaced (pending ranges never overlap each other, so the
-        // last one starting before `e` is the only one that can).
-        let overlap = st.pending_ranges.range(..e).next_back().filter(|(_, &pe)| pe > s).map(|(&ps, &pe)| (ps, pe));
-        // A pending bind or unbind of exactly the same range is replaced: the GPU never sees the
-        // state in between, since the flush still comes before the next reader submission.
-        if overlap == Some((s, e)) {
-            self.drop_pending(st, s, e);
-            bindlog::coalesced(s, e - s);
-        } else if overlap.is_some() || st.pending.len() >= MAX_PENDING {
-            let _t = if overlap.is_some() { crate::span!("bind flush: range changed twice") } else { crate::span!("bind flush: batch full") };
+        // A range bound twice in one batch is undefined (VUID-VkBindSparseInfo-pBufferBinds).
+        // Because no reader submission can run before this pending batch is flushed (`bind_wait`),
+        // any earlier queued bind overlapping `[s, e)` is superseded by the new one: trim or drop
+        // the overlapped portion in-place instead of forcing an extra `vkQueueBindSparse` flush.
+        let overlapped = trim_pending_range(
+            &mut st.pending_ranges,
+            &mut st.pending,
+            |idx| st.windows.get(&idx).map(|w| w.buffer),
+            s,
+            e,
+        );
+        if overlapped > 0 {
+            bindlog::coalesced(s, overlapped);
+        }
+        if st.pending.len() >= MAX_PENDING {
+            let _t = crate::span!("bind flush: batch full");
             self.flush_binds(st);
         }
         st.pending_ranges.insert(s, e);
@@ -403,19 +486,6 @@ impl Memory {
         }
         self.order().mark_dirty();
         Ok(())
-    }
-
-    /// Removes the queued binds of exactly `[s, e)` (`queue_bind` replaces them).
-    fn drop_pending(&self, st: &mut State, s: u64, e: u64) {
-        st.pending_ranges.remove(&s);
-        let mut idx = s >> WIN_SHIFT;
-        while idx << WIN_SHIFT < e {
-            if let Some(w) = st.windows.get(&idx).map(|w| w.buffer) {
-                let (lo, hi) = (s.max(idx << WIN_SHIFT) - (idx << WIN_SHIFT), e.min((idx + 1) << WIN_SHIFT) - (idx << WIN_SHIFT));
-                st.pending.retain(|(b, bind)| !(*b == w && bind.resource_offset >= lo && bind.resource_offset + bind.size <= hi));
-            }
-            idx += 1;
-        }
     }
 
     /// Prepares a flush of the queued binds (`prepare`); `send` hands it to the sparse queue.
@@ -652,5 +722,82 @@ mod tests {
         merge_adjacent(&mut v);
         let got: Vec<_> = v.iter().map(|x| (x.resource_offset, x.size, x.memory.as_raw(), x.memory_offset)).collect();
         assert_eq!(got, vec![(0x00, 0x30, 1, 0x100), (0x30, 0x10, 1, 0x200), (0x40, 0x10, 2, 0x210), (0x50, 0x30, 0, 0), (0x90, 0x10, 0, 0)]);
+    }
+
+    #[test]
+    fn trim_pending_coalesces_partial_split_superset_and_cross_window_overlaps() {
+        let win = |idx: u64| Some(vk::Buffer::from_raw(idx + 10));
+        let mut ranges = std::collections::BTreeMap::new();
+        let mut pending: Vec<(vk::Buffer, vk::SparseMemoryBind)> = Vec::new();
+        let queue = |ranges: &mut std::collections::BTreeMap<u64, u64>,
+                     pending: &mut Vec<(vk::Buffer, vk::SparseMemoryBind)>,
+                     s: u64,
+                     len: u64,
+                     mem: u64,
+                     moff: u64| -> u64 {
+            let e = s + len;
+            let ov = trim_pending_range(ranges, pending, win, s, e);
+            ranges.insert(s, e);
+            let mut cur = s;
+            while cur < e {
+                let idx = cur >> WIN_SHIFT;
+                let hi = e.min((idx + 1) << WIN_SHIFT);
+                let roff = cur - (idx << WIN_SHIFT);
+                let m = if mem == 0 { 0 } else { moff + (cur - s) };
+                pending.push((win(idx).unwrap(), b(roff, hi - cur, mem, m)));
+                cur = hi;
+            }
+            ov
+        };
+
+        // 1. Bind [0x0, 0x40000) to mem 1 at offset 0x10000, then carve [0x10000, 0x20000) with unbind.
+        assert_eq!(queue(&mut ranges, &mut pending, 0x0, 0x40000, 1, 0x10000), 0);
+        assert_eq!(queue(&mut ranges, &mut pending, 0x10000, 0x10000, 0, 0), 0x10000);
+        assert_eq!(ranges.iter().map(|(&s, &e)| (s, e)).collect::<Vec<_>>(), vec![(0x0, 0x10000), (0x10000, 0x20000), (0x20000, 0x40000)]);
+
+        // 2. Partial right + left overlap spanning the unbind and right piece: [0x18000, 0x30000) -> mem 2 @ 0x5000.
+        assert_eq!(queue(&mut ranges, &mut pending, 0x18000, 0x18000, 2, 0x5000), 0x18000);
+        let mut w0: Vec<_> = pending.iter().filter(|(buf, _)| *buf == win(0).unwrap()).map(|(_, x)| *x).collect();
+        merge_adjacent(&mut w0);
+        let got: Vec<_> = w0.iter().map(|x| (x.resource_offset, x.size, x.memory.as_raw(), x.memory_offset)).collect();
+        assert_eq!(got, vec![
+            (0x0, 0x10000, 1, 0x10000),
+            (0x10000, 0x8000, 0, 0),
+            (0x18000, 0x18000, 2, 0x5000),
+            (0x30000, 0x10000, 1, 0x40000),
+        ]);
+
+        // 3. Cross-window bind spanning window 0 -> window 1, then a partial overwrite across the border.
+        let border = 1u64 << WIN_SHIFT;
+        assert_eq!(queue(&mut ranges, &mut pending, border - 0x20000, 0x40000, 3, 0x1000), 0);
+        assert_eq!(queue(&mut ranges, &mut pending, border - 0x10000, 0x20000, 4, 0x9000), 0x20000);
+        let mut w0_all: Vec<_> = pending.iter().filter(|(buf, _)| *buf == win(0).unwrap()).map(|(_, x)| *x).collect();
+        let mut w1_all: Vec<_> = pending.iter().filter(|(buf, _)| *buf == win(1).unwrap()).map(|(_, x)| *x).collect();
+        merge_adjacent(&mut w0_all);
+        merge_adjacent(&mut w1_all);
+        // Verify no overlaps remain in either window and exact memory_offsets on split right side.
+        for list in [&w0_all, &w1_all] {
+            for pair in list.windows(2) {
+                assert!(pair[0].resource_offset + pair[0].size <= pair[1].resource_offset);
+            }
+        }
+        assert_eq!(
+            w1_all.iter().map(|x| (x.resource_offset, x.size, x.memory.as_raw(), x.memory_offset)).collect::<Vec<_>>(),
+            vec![(0x0, 0x10000, 4, 0x19000), (0x10000, 0x10000, 3, 0x31000)]
+        );
+
+        // 4. Superset unbind absorbs everything in [0x0, 0x40000), then a subrange bind splits the unbind with offset 0.
+        assert_eq!(queue(&mut ranges, &mut pending, 0x0, 0x40000, 0, 0), 0x40000);
+        assert_eq!(queue(&mut ranges, &mut pending, 0x10000, 0x10000, 5, 0x2000), 0x10000);
+        let mut w0_low: Vec<_> = pending
+            .iter()
+            .filter(|(buf, x)| *buf == win(0).unwrap() && x.resource_offset < 0x40000)
+            .map(|(_, x)| *x)
+            .collect();
+        merge_adjacent(&mut w0_low);
+        assert_eq!(
+            w0_low.iter().map(|x| (x.resource_offset, x.size, x.memory.as_raw(), x.memory_offset)).collect::<Vec<_>>(),
+            vec![(0x0, 0x10000, 0, 0), (0x10000, 0x10000, 5, 0x2000), (0x20000, 0x20000, 0, 0)]
+        );
     }
 }
