@@ -114,6 +114,55 @@ pub fn has_stencil(f: F) -> bool {
     matches!(f, F::D32_SFLOAT_S8_UINT | F::D16_UNORM_S8_UINT)
 }
 
+/// View-format compatibility list for an optimal image (vkd3d-proton `libs/vkd3d/resource.c:375-430`,
+/// `vkd3d_get_format_compatibility_list`):
+/// - `None`: keep unconstrained `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` (depth/stencil images and
+///   `ALLOW_UNORDERED_ACCESS` images, which may alias cross-family such as `R32_UINT` compute targets
+///   viewed as `E5B9G9R9_UFLOAT_PACK32` in `slotwrite.rs`, or FL11 32-bit typeless UAV casts).
+/// - `Some(&[])`: omit `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` (single format; preserves RADV GFX11/12 DCC).
+/// - `Some(list)`: keep `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` paired with `VkImageFormatListCreateInfo`
+///   containing `list` (preserves RADV GFX11/12 DCC for compatible families).
+pub fn view_format_list(dxgi: u32, fmt: F, allow_uav: bool) -> Option<&'static [F]> {
+    if is_depth(fmt) || allow_uav {
+        return None;
+    }
+    match dxgi {
+        // Typeless colour families: every typed Vulkan format `dxgi()` maps from the family.
+        1 => Some(&[F::R32G32B32A32_SFLOAT, F::R32G32B32A32_UINT, F::R32G32B32A32_SINT]),
+        5 => Some(&[F::R32G32B32_SFLOAT, F::R32G32B32_UINT, F::R32G32B32_SINT]),
+        9 => Some(&[F::R16G16B16A16_SFLOAT, F::R16G16B16A16_UNORM, F::R16G16B16A16_UINT, F::R16G16B16A16_SNORM, F::R16G16B16A16_SINT]),
+        15 => Some(&[F::R32G32_SFLOAT, F::R32G32_UINT, F::R32G32_SINT]),
+        23 => Some(&[F::A2B10G10R10_UNORM_PACK32, F::A2B10G10R10_UINT_PACK32]),
+        27 => Some(&[F::R8G8B8A8_UNORM, F::R8G8B8A8_SRGB, F::R8G8B8A8_UINT, F::R8G8B8A8_SNORM, F::R8G8B8A8_SINT]),
+        33 => Some(&[F::R16G16_SFLOAT, F::R16G16_UNORM, F::R16G16_UINT, F::R16G16_SNORM, F::R16G16_SINT]),
+        39 => Some(&[F::R32_SFLOAT, F::R32_UINT, F::R32_SINT]),
+        48 => Some(&[F::R8G8_UNORM, F::R8G8_UINT, F::R8G8_SNORM, F::R8G8_SINT]),
+        53 => Some(&[F::R16_SFLOAT, F::R16_UNORM, F::R16_UINT, F::R16_SNORM, F::R16_SINT]),
+        60 => Some(&[F::R8_UNORM, F::R8_UINT, F::R8_SNORM, F::R8_SINT]),
+        70 => Some(&[F::BC1_RGBA_UNORM_BLOCK, F::BC1_RGBA_SRGB_BLOCK]),
+        73 => Some(&[F::BC2_UNORM_BLOCK, F::BC2_SRGB_BLOCK]),
+        76 => Some(&[F::BC3_UNORM_BLOCK, F::BC3_SRGB_BLOCK]),
+        79 => Some(&[F::BC4_UNORM_BLOCK, F::BC4_SNORM_BLOCK]),
+        82 => Some(&[F::BC5_UNORM_BLOCK, F::BC5_SNORM_BLOCK]),
+        90 | 92 => Some(&[F::B8G8R8A8_UNORM, F::B8G8R8A8_SRGB]),
+        94 => Some(&[F::BC6H_UFLOAT_BLOCK, F::BC6H_SFLOAT_BLOCK]),
+        97 => Some(&[F::BC7_UNORM_BLOCK, F::BC7_SRGB_BLOCK]),
+        // Typed formats whose views can switch between sRGB/UNORM (or UNORM/SNORM, UFLOAT/SFLOAT for BC).
+        _ => match fmt {
+            F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB => Some(&[F::R8G8B8A8_UNORM, F::R8G8B8A8_SRGB]),
+            F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB => Some(&[F::B8G8R8A8_UNORM, F::B8G8R8A8_SRGB]),
+            F::BC1_RGBA_UNORM_BLOCK | F::BC1_RGBA_SRGB_BLOCK => Some(&[F::BC1_RGBA_UNORM_BLOCK, F::BC1_RGBA_SRGB_BLOCK]),
+            F::BC2_UNORM_BLOCK | F::BC2_SRGB_BLOCK => Some(&[F::BC2_UNORM_BLOCK, F::BC2_SRGB_BLOCK]),
+            F::BC3_UNORM_BLOCK | F::BC3_SRGB_BLOCK => Some(&[F::BC3_UNORM_BLOCK, F::BC3_SRGB_BLOCK]),
+            F::BC4_UNORM_BLOCK | F::BC4_SNORM_BLOCK => Some(&[F::BC4_UNORM_BLOCK, F::BC4_SNORM_BLOCK]),
+            F::BC5_UNORM_BLOCK | F::BC5_SNORM_BLOCK => Some(&[F::BC5_UNORM_BLOCK, F::BC5_SNORM_BLOCK]),
+            F::BC6H_UFLOAT_BLOCK | F::BC6H_SFLOAT_BLOCK => Some(&[F::BC6H_UFLOAT_BLOCK, F::BC6H_SFLOAT_BLOCK]),
+            F::BC7_UNORM_BLOCK | F::BC7_SRGB_BLOCK => Some(&[F::BC7_UNORM_BLOCK, F::BC7_SRGB_BLOCK]),
+            _ => Some(&[]),
+        },
+    }
+}
+
 /// D3D12_BLEND to a Vulkan blend factor.
 pub fn blend_factor(b: u32) -> ash::vk::BlendFactor {
     use ash::vk::BlendFactor as B;
@@ -316,5 +365,49 @@ mod tests {
         assert_eq!(dxgi(115, false).map(|f| f.1), frame::tiling::format(115).map(|t| t.bytes));
         assert_eq!(dxgi(115, false).unwrap().1, 2);
         assert_eq!(dxgi(45, true).unwrap().0, F::D32_SFLOAT_S8_UINT);
+    }
+
+    #[test]
+    fn view_format_list_covers_own_format_typeless_families_and_keeps_uav_depth_unconstrained() {
+        for f in 1..=120 {
+            for depth_ok in [false, true] {
+                let Some((vk_fmt, _)) = dxgi(f, depth_ok) else { continue };
+                assert_eq!(view_format_list(f, vk_fmt, true), None, "UAV image DXGI {f} stays unconstrained");
+                if is_depth(vk_fmt) {
+                    assert_eq!(view_format_list(f, vk_fmt, false), None, "depth image DXGI {f} stays unconstrained");
+                    continue;
+                }
+                if let Some(list) = view_format_list(f, vk_fmt, false)
+                    && !list.is_empty()
+                {
+                    // VUID-VkImageCreateInfo-pNext-04737: format must appear in pViewFormats when non-empty.
+                    assert!(list.contains(&vk_fmt), "DXGI {f} ({vk_fmt:?}) missing from its own format list {list:?}");
+                }
+            }
+        }
+        // Typeless BC and BGRA families (all must carry both typed variants).
+        for (typeless, typed) in [
+            (27, &[28u32, 29, 30, 31, 32][..]),
+            (70, &[71, 72][..]),
+            (73, &[74, 75][..]),
+            (76, &[77, 78][..]),
+            (79, &[80, 81][..]),
+            (82, &[83, 84][..]),
+            (90, &[87, 91][..]),
+            (92, &[88, 93][..]),
+            (94, &[95, 96][..]),
+            (97, &[98, 99][..]),
+        ] {
+            let base = dxgi(typeless, false).unwrap().0;
+            let list = view_format_list(typeless, base, false).unwrap();
+            for &t in typed {
+                let vf = dxgi(t, false).unwrap().0;
+                assert!(list.contains(&vf), "typeless DXGI {typeless} missing member DXGI {t} ({vf:?})");
+            }
+        }
+        // Single-format render targets omit MUTABLE_FORMAT completely.
+        assert_eq!(view_format_list(26, F::B10G11R11_UFLOAT_PACK32, false), Some(&[][..]));
+        assert_eq!(view_format_list(10, F::R16G16B16A16_SFLOAT, false), Some(&[][..]));
+        assert_eq!(view_format_list(41, F::R32_SFLOAT, false), Some(&[][..]));
     }
 }

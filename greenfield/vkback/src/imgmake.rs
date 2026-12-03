@@ -62,9 +62,12 @@ impl VulkanBackend {
         let tp = crate::tick::Tick::now();
         let props = unsafe { self.d.instance.get_physical_device_format_properties(self.d.phys, fmt) }.optimal_tiling_features;
         self.pf("img:   of which format properties (vkGetPhysicalDeviceFormatProperties)", tp);
+        // Only request STORAGE when D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS (bit 2) is set
+        // (vkd3d-proton libs/vkd3d/resource.c:970-971); unneeded STORAGE disables RADV GFX11/12 DCC.
+        let allow_uav = desc.flags & 4 != 0;
         let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-        let extended = self.storage_needs_extended_usage(desc, fmt, props);
-        if props.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) || extended {
+        let extended = allow_uav && self.storage_needs_extended_usage(desc, fmt, props);
+        if allow_uav && (props.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) || extended) {
             usage |= vk::ImageUsageFlags::STORAGE;
         }
         self.census_target(desc, fmt, is_depth || props.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT));
@@ -73,7 +76,11 @@ impl VulkanBackend {
         } else if props.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
             usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
         }
-        let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
+        let view_list = fmt::view_format_list(desc.format, fmt, allow_uav);
+        let mut flags = match view_list {
+            Some([]) => vk::ImageCreateFlags::empty(),
+            _ => vk::ImageCreateFlags::MUTABLE_FORMAT,
+        };
         if extended {
             flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
         }
@@ -83,7 +90,10 @@ impl VulkanBackend {
         if ty == vk::ImageType::TYPE_3D {
             flags |= vk::ImageCreateFlags::TYPE_2D_ARRAY_COMPATIBLE;
         }
-        let ci = vk::ImageCreateInfo::default()
+        let mut fmt_list = view_list
+            .filter(|list| !list.is_empty())
+            .map(|list| vk::ImageFormatListCreateInfo::default().view_formats(list));
+        let mut ci = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(ty)
             .format(fmt)
@@ -94,6 +104,9 @@ impl VulkanBackend {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        if let Some(list) = fmt_list.as_mut() {
+            ci = ci.push_next(list);
+        }
         unsafe {
             let t0 = crate::tick::Tick::now();
             let image = self.d.dev.create_image(&ci, None).map_err(|e| format!("create_image {desc:?}: {e}"))?;

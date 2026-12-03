@@ -34,7 +34,8 @@ impl VulkanBackend {
             return None;
         }
         let own = feats(self, image_fmt);
-        let image_storage = own.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) || self.storage_needs_extended_usage(desc, image_fmt, own);
+        let allow_uav = desc.flags & 4 != 0;
+        let image_storage = allow_uav && (own.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) || self.storage_needs_extended_usage(desc, image_fmt, own));
         if !image_storage {
             let f = key.fmt;
             self.note("unordered view of an image made without storage usage (null)", || format!("{f:?} of {image_fmt:?}"));
