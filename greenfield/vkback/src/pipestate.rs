@@ -226,15 +226,19 @@ impl ListState {
         let set = &mut self.set;
         set.start(cb);
         unsafe {
-            let vpw: Vec<[u32; 6]> = vp.iter().map(|v| [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth].map(f32::to_bits)).collect();
-            if vpw != set.viewports {
+            let vp_same = set.viewports.len() == vp.len()
+                && vp.iter().zip(&set.viewports).all(|(v, &prev)| [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth].map(f32::to_bits) == prev);
+            if !vp_same {
                 dev.cmd_set_viewport_with_count(cb, vp);
-                set.viewports = vpw;
+                set.viewports.clear();
+                set.viewports.extend(vp.iter().map(|v| [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth].map(f32::to_bits)));
             }
-            let scw: Vec<[i32; 4]> = sc.iter().map(|r| [r.offset.x, r.offset.y, r.extent.width as i32, r.extent.height as i32]).collect();
-            if scw != set.scissors {
+            let sc_same = set.scissors.len() == sc.len()
+                && sc.iter().zip(&set.scissors).all(|(r, &prev)| [r.offset.x, r.offset.y, r.extent.width as i32, r.extent.height as i32] == prev);
+            if !sc_same {
                 dev.cmd_set_scissor_with_count(cb, sc);
-                set.scissors = scw;
+                set.scissors.clear();
+                set.scissors.extend(sc.iter().map(|r| [r.offset.x, r.offset.y, r.extent.width as i32, r.extent.height as i32]));
             }
             if DynSet::changed(&mut set.stencil_ref, self.stencil_ref) {
                 dev.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT_AND_BACK, self.stencil_ref);

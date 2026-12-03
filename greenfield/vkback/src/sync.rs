@@ -81,11 +81,26 @@ impl VulkanBackend {
                 }
             }
         }
-        let atts: Vec<u64> = match class {
-            "op: draw" => self.rec.targets.iter().chain(self.rec.depth_target.iter()).map(|t| t.resource).collect(),
-            "op: clear" => self.clear_att.take().into_iter().collect(),
-            _ => vec![],
-        };
+        let mut atts = [0u64; 9];
+        let mut n_atts = 0usize;
+        match class {
+            "op: draw" => {
+                for r in self.rec.targets.iter().chain(self.rec.depth_target.iter()).map(|t| t.resource) {
+                    if n_atts < atts.len() {
+                        atts[n_atts] = r;
+                        n_atts += 1;
+                    }
+                }
+            }
+            "op: clear" => {
+                if let Some(r) = self.clear_att.take() {
+                    atts[0] = r;
+                    n_atts = 1;
+                }
+            }
+            _ => {}
+        }
+        let atts = &atts[..n_atts];
         let continuing = class == "op: draw" && self.same_pass();
         if continuing {
             // Same pass: Vulkan keeps primitive order for attachment writes, as D3D12 does.
@@ -104,7 +119,7 @@ impl VulkanBackend {
             unsafe { self.vk.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&b)) };
             self.sync_stats.barriers += 1;
         }
-        self.att_written.extend(atts);
+        self.att_written.extend(atts.iter().copied());
         let (st, acc) = Self::class_scope(class);
         self.since.0 |= st;
         if self.clamp_pro.is_some() && acc.contains(vk::AccessFlags2::SHADER_WRITE) {

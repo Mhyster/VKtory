@@ -14,27 +14,36 @@ use frame::d3d::{Rect, Viewport};
 /// D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE.
 const MOST: usize = 16;
 
-/// The Vulkan viewports (negative height: D3D clip space orientation) and clamped scissors for the
-/// title's `vps` and `scs` over a render area of `ext`. Missing ones are the whole render area.
-pub(crate) fn rects(vps: &[Viewport], scs: &[Rect], ext: vk::Extent2D) -> (Vec<vk::Viewport>, Vec<vk::Rect2D>) {
+/// Stack-allocated Vulkan viewports (negative height: D3D clip space orientation) and clamped
+/// scissors for the title's `vps` and `scs` over a render area of `ext`, avoiding per-draw heap
+/// allocations. Returns `(viewports, scissors, count)` with `1 <= count <= 16`.
+pub(crate) fn rects_stack(vps: &[Viewport], scs: &[Rect], ext: vk::Extent2D) -> ([vk::Viewport; MOST], [vk::Rect2D; MOST], usize) {
     let n = vps.len().clamp(1, MOST);
     let full_vp = Viewport { x: 0.0, y: 0.0, w: ext.width as f32, h: ext.height as f32, min_depth: 0.0, max_depth: 1.0 };
     let full_sc = Rect { left: 0, top: 0, right: ext.width as i32, bottom: ext.height as i32 };
-    let mut out_vp = Vec::with_capacity(n);
-    let mut out_sc = Vec::with_capacity(n);
+    let mut out_vp = [vk::Viewport::default(); MOST];
+    let mut out_sc = [vk::Rect2D::default(); MOST];
     for i in 0..n {
         let vp = vps.get(i).copied().unwrap_or(full_vp);
         let sc = scs.get(i).copied().unwrap_or(full_sc);
-        out_vp.push(vk::Viewport { x: vp.x, y: vp.y + vp.h, width: vp.w, height: -vp.h, min_depth: vp.min_depth, max_depth: vp.max_depth });
+        out_vp[i] = vk::Viewport { x: vp.x, y: vp.y + vp.h, width: vp.w, height: -vp.h, min_depth: vp.min_depth, max_depth: vp.max_depth };
         // command.c:8429-8448, in D3D terms (y down, the height as the title gave it).
         let tl_x = sc.left.max(vp.x.max(0.0) as i32);
         let tl_y = sc.top.max(vp.y.min(vp.y + vp.h).max(0.0) as i32);
         let br_x = (ext.width as i32).min((vp.x + vp.w).max(0.0) as i32).max(tl_x);
         let br_y = (ext.height as i32).min(vp.y.max(vp.y + vp.h).max(0.0) as i32).max(tl_y);
         let (sw, sh) = ((sc.right - sc.left).max(0) as u32, (sc.bottom - sc.top).max(0) as u32);
-        out_sc.push(vk::Rect2D { offset: vk::Offset2D { x: tl_x, y: tl_y }, extent: vk::Extent2D { width: sw.min((br_x - tl_x) as u32), height: sh.min((br_y - tl_y) as u32) } });
+        out_sc[i] = vk::Rect2D { offset: vk::Offset2D { x: tl_x, y: tl_y }, extent: vk::Extent2D { width: sw.min((br_x - tl_x) as u32), height: sh.min((br_y - tl_y) as u32) } };
     }
-    (out_vp, out_sc)
+    (out_vp, out_sc, n)
+}
+
+/// The Vulkan viewports (negative height: D3D clip space orientation) and clamped scissors for the
+/// title's `vps` and `scs` over a render area of `ext`. Missing ones are the whole render area.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn rects(vps: &[Viewport], scs: &[Rect], ext: vk::Extent2D) -> (Vec<vk::Viewport>, Vec<vk::Rect2D>) {
+    let (vp, sc, n) = rects_stack(vps, scs, ext);
+    (vp[..n].to_vec(), sc[..n].to_vec())
 }
 
 #[cfg(test)]

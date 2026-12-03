@@ -2726,10 +2726,10 @@ impl VulkanBackend {
                 has_stencil = self.images.get(&t.resource).is_some_and(|i| fmt::has_stencil(i.fmt));
             }
         }
-        let (vp, sc) = viewport::rects(&self.rec.viewports, &self.rec.scissors, ext);
+        let (vps, scs, n_vp) = viewport::rects_stack(&self.rec.viewports, &self.rec.scissors, ext);
         let topo = pipestate::topology(self.rec.topology);
         if crate::envc!("VKB_TRACE").is_ok() {
-            eprintln!("[draw state] viewport {vp:?} scissor {sc:?} ext {ext:?} topo {}", self.rec.topology);
+            eprintln!("[draw state] viewport {:?} scissor {:?} ext {ext:?} topo {}", &vps[..n_vp], &scs[..n_vp], self.rec.topology);
         }
         // Rect lists: each three vertices become a 4-vertex strip (the fourth corner computed
         // from the title's vertex buffer, or vertex id 3 for shaders without one).
@@ -2809,7 +2809,7 @@ impl VulkanBackend {
             let bytes = std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 4);
             self.vk.cmd_push_constants(cb, layout, vk::ShaderStageFlags::ALL, 0, bytes);
             self.pstate.pipeline = id;
-            self.rec.list_state.record(&self.vk, cb, self.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, &vp, &sc, &mut self.pstate);
+            self.rec.list_state.record(&self.vk, cb, self.pipelines.get(&id).and_then(|p| p.graphics.as_deref()), topo, call_kind_mesh, &vps[..n_vp], &scs[..n_vp], &mut self.pstate);
             // Before the vertex binds: a pipeline without dynamic strides in between took them (a mesh
             // draw binds no vertex buffers and counts as one).
             let vb_slots = self.built[&id].vb_slots;
